@@ -28,7 +28,9 @@ echo.
 echo [2/2] Installing paddleocr + onnxruntime-directml ...
 echo This may take 1-3 minutes...
 echo.
-ppocr_v6_env\Scripts\pip install paddleocr onnxruntime-directml --upgrade
+REM paddleocr is capped below 3.9: the plugin relies on paddlex internals that are
+REM verified on 3.7.x and 3.8.x (PP-DocLayoutV4 layout analysis needs 3.8+).
+ppocr_v6_env\Scripts\pip install "paddleocr>=3.7.0,<3.9" onnxruntime-directml --upgrade
 if errorlevel 1 goto :install_fail
 
 echo.
@@ -69,7 +71,7 @@ exit /b 1
 :install_fail
 echo.
 echo [WARNING] Auto-install failed. Please run manually:
-echo   ppocr_v6_env\Scripts\pip install paddleocr onnxruntime-directml
+echo   ppocr_v6_env\Scripts\pip install "paddleocr>=3.7.0,<3.9" onnxruntime-directml
 echo.
 echo NOTE: onnxruntime-directml conflicts with onnxruntime / onnxruntime-gpu.
 echo       This script uninstalls them automatically before installing;

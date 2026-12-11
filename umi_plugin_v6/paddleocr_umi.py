@@ -23,15 +23,18 @@ ExeConfigs = [
     ("cls", "cls"),
     ("rec_batch_num", "rec_batch_num"),
     ("limit_side_len", "limit_side_len"),
+    # 大页面检测尺寸上限：长边超过该值的页面先等比缩小再识别
+    ("max_det_side", "max_det_side"),
     ("use_gpu", "use_gpu"),
     # CPU 推理线程数：0=自动（全部核心），调小可降低内存占用
     ("cpu_threads", "cpu_threads"),
     # A1: det 框内缩比例，传给 server.py，0=关闭
     ("shrink_poly_ratio", "shrink_poly_ratio"),
-    # 表格识别：开关 + 输出格式（html / tsv / off）
-    # 元组为 (server参数名, 界面键名)；界面键名用 w1_/w2_ 前缀让字母序排在 vertical_text 之后（QVariantMap 按键名排序）
+    # 表格识别：开关 + 输出格式（html / tsv / off）；版面阅读顺序：开关
+    # 元组为 (server参数名, 界面键名)；界面键名用 w1_/w2_/w3_ 前缀让字母序排在 vertical_text 之后（QVariantMap 按键名排序）
     ("table_mode", "w1_table_mode"),
     ("table_format", "w2_table_format"),
+    ("layout_mode", "w3_layout_mode"),
 ]
 
 
@@ -226,6 +229,30 @@ class Api:
     def runTableBase64(self, imageBase64):
         self.__runBefore()
         res = self.api.runDict({"image_base64": imageBase64, "table": True})
+        self.__ramClear()
+        return res
+
+    # --- 版面分析（可选高级功能，PP-DocLayoutV4）---
+    # 返回结构：{"code": 100, "data": {"width", "height", "regions": [...], "deformation"}}
+    # regions 按阅读顺序排列，每项含 label / label_zh / class_id / score / box / polygon / order；
+    # 不参与阅读顺序的类别（表格、图片、页眉页脚等）order 为 None，排在末尾。
+    # 模型按需懒加载（首次调用需下载约 137MB），需要 paddleocr 3.8.0 及以上。
+    def runLayoutPath(self, imgPath: str):
+        self.__runBefore()
+        res = self.api.runDict({"image_path": imgPath, "layout": True})
+        self.__ramClear()
+        return res
+
+    def runLayoutBytes(self, imageBytes):
+        self.__runBefore()
+        imageBase64 = b64encode(imageBytes).decode("utf-8")
+        res = self.api.runDict({"image_base64": imageBase64, "layout": True})
+        self.__ramClear()
+        return res
+
+    def runLayoutBase64(self, imageBase64):
+        self.__runBefore()
+        res = self.api.runDict({"image_base64": imageBase64, "layout": True})
         self.__ramClear()
         return res
 

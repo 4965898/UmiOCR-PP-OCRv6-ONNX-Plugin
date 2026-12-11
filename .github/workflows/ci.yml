@@ -1,0 +1,52 @@
+name: CI
+
+# 五个 mock/静态测试都不需要 paddleocr、onnxruntime 或 GPU：
+#   test_table_lifecycle.py      表格管道生命周期 + 周期重建状态机（需要 numpy）
+#   test_layout_reorder.py       PP-DocLayoutV4 版面阅读顺序重排 + 版面模型生命周期（需要 numpy）
+#   test_conv_algo_fallback.py   cuDNN 卷积算法搜索 HEURISTIC 及其失败时退回 DEFAULT（需要 numpy）
+#   test_downscale.py            大页面先缩小再做识别 + 坐标换算回原图（需要 numpy）
+#   test_config_consistency.py   ExeConfigs / 设置项 / i18n 映射一致性
+# test_tbpu_compat.py 依赖仓库外的 Umi-OCR 源码副本（_tbpu_v215/），不在此运行。
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    name: Mock tests (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.13"]
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install test dependency
+        run: python -m pip install numpy
+
+      - name: Syntax check (plugin sources)
+        run: python -m compileall -q umi_plugin_v6
+
+      - name: Table pipeline lifecycle
+        run: python test_table_lifecycle.py
+
+      - name: Layout reading order
+        run: python test_layout_reorder.py
+
+      - name: cuDNN algorithm search fallback
+        run: python test_conv_algo_fallback.py
+
+      - name: Large-page downscaling
+        run: python test_downscale.py
+
+      - name: Config mapping consistency
+        run: python test_config_consistency.py

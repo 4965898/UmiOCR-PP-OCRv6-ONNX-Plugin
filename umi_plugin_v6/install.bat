@@ -98,7 +98,9 @@ goto :uv_setup
 echo.
 echo 安装依赖 paddleocr + onnxruntime（约 200MB，需 1-3 分钟）...
 echo.
-ppocr_v6_env\Scripts\python -m pip install paddleocr onnxruntime --upgrade
+REM paddleocr is capped below 3.9: the plugin relies on paddlex internals that are
+REM verified on 3.7.x and 3.8.x (PP-DocLayoutV4 layout analysis needs 3.8+).
+ppocr_v6_env\Scripts\python -m pip install "paddleocr>=3.7.0,<3.9" onnxruntime --upgrade
 if errorlevel 1 goto :deps_fail
 
 echo.
@@ -120,7 +122,7 @@ goto :done
 :deps_fail
 echo.
 echo [ERROR] 依赖安装失败。请检查网络后重试，或手动执行：
-echo   ppocr_v6_env\Scripts\python -m pip install paddleocr onnxruntime
+echo   ppocr_v6_env\Scripts\python -m pip install "paddleocr>=3.7.0,<3.9" onnxruntime
 echo.
 pause
 exit /b 1

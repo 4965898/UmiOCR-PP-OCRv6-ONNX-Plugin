@@ -51,7 +51,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='
 if errorlevel 1 goto :uv_fail
 echo.
 echo [INFO] Reinstalling base dependencies (paddleocr + onnxruntime)...
-ppocr_v6_env\Scripts\python -m pip install paddleocr onnxruntime
+REM paddleocr is capped below 3.9: the plugin relies on paddlex internals that are
+REM verified on 3.7.x and 3.8.x (PP-DocLayoutV4 layout analysis needs 3.8+).
+ppocr_v6_env\Scripts\python -m pip install "paddleocr>=3.7.0,<3.9" onnxruntime
 if errorlevel 1 goto :deps_fail
 goto :install
 
@@ -75,7 +77,7 @@ echo   - nvidia-cudnn-cu13 (cuDNN 9.x for CUDA 13)
 echo   - nvidia-cufft, nvidia-curand, etc.
 echo No manual CUDA/cuDNN installation is needed.
 echo.
-ppocr_v6_env\Scripts\pip install paddleocr "onnxruntime-gpu[cuda,cudnn]>=1.28" --upgrade
+ppocr_v6_env\Scripts\pip install "paddleocr>=3.7.0,<3.9" "onnxruntime-gpu[cuda,cudnn]>=1.28" --upgrade
 if errorlevel 1 goto :install_fail
 
 echo.
@@ -137,7 +139,7 @@ exit /b 1
 :deps_fail
 echo.
 echo [ERROR] Failed to install base dependencies. Check network and retry, or run:
-echo   ppocr_v6_env\Scripts\python -m pip install paddleocr onnxruntime
+echo   ppocr_v6_env\Scripts\python -m pip install "paddleocr>=3.7.0,<3.9" onnxruntime
 echo.
 pause
 exit /b 1
@@ -166,7 +168,7 @@ exit /b 1
 :install_fail
 echo.
 echo [WARNING] Auto-install failed. Please run manually:
-echo   ppocr_v6_env\Scripts\pip install paddleocr "onnxruntime-gpu[cuda,cudnn]>=1.28"
+echo   ppocr_v6_env\Scripts\pip install "paddleocr>=3.7.0,<3.9" "onnxruntime-gpu[cuda,cudnn]>=1.28"
 echo.
 pause
 exit /b 1

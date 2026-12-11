@@ -159,7 +159,9 @@ for _ in range(3):
     run()
 check("T12 连续表格页不反复销毁(streak=0)", S._table_pipe is not None and S._table_no_table_streak == 0)
 
-# ===== T13：DML 每30页重建 / CUDA 每50页重建（30页不触发）=====
+# ===== T13：周期重建阈值（DML / CUDA / CPU 各按自己的常量，到阈值页重建一次）=====
+# 阈值曾从 50 调到 30（见 ppocr_v6_server._REBUILD_PAGE_THRESHOLD 的说明），本用例
+# 直接读取常量，验证"阈值前一页不重建、阈值页恰好重建一次"的机制，避免数值再变时过期。
 _count = [0]
 _orig_rebuild = S._rebuild_ocr
 
@@ -170,22 +172,25 @@ def counting_rebuild():
 
 
 S._rebuild_ocr = counting_rebuild
-reset_state()
-S._gpu_backend = "directml"
-S._table_mode = False
-_count[0] = 0
-for _ in range(30):
-    run()
-dml_count = _count[0]
-reset_state()
-S._gpu_backend = "cuda"
-S._table_mode = False
-_count[0] = 0
-for _ in range(30):
-    run()
-cuda_count = _count[0]
+_rebuild_counts = {}
+for _backend, _threshold in (
+    ("directml", S._REBUILD_PAGE_THRESHOLD_DML),
+    ("cuda", S._REBUILD_PAGE_THRESHOLD),
+    (None, S._REBUILD_PAGE_THRESHOLD),
+):
+    reset_state()
+    S._gpu_backend = _backend
+    S._table_mode = False
+    _count[0] = 0
+    for _ in range(_threshold - 1):
+        run()
+    before = _count[0]
+    run()  # 第 threshold 页
+    _rebuild_counts[_backend] = (before, _count[0])
 S._rebuild_ocr = _orig_rebuild
-check("T13 DML每30页重建/CUDA 30页不重建", dml_count == 1 and cuda_count == 0)
+check("T13 DML/CUDA/CPU 均在阈值页(%d/%d/%d)重建且仅重建一次"
+      % (S._REBUILD_PAGE_THRESHOLD_DML, S._REBUILD_PAGE_THRESHOLD, S._REBUILD_PAGE_THRESHOLD),
+      all(before == 0 and after == 1 for before, after in _rebuild_counts.values()))
 
 # ===== 汇总 =====
 print("\n=== %d/%d passed ===" % (passed, passed + failed))

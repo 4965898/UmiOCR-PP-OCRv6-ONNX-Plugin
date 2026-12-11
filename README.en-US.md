@@ -1,4 +1,4 @@
-# UmiOCR PP-OCRv6 ONNX Plugin (v2.1.2)
+# UmiOCR PP-OCRv6 ONNX Plugin (v2.2.0)
 
 This repository contains two versions of the Umi-OCR PaddleOCR plugin:
 
@@ -11,7 +11,7 @@ This repository contains two versions of the Umi-OCR PaddleOCR plugin:
 
 # PP-OCRv6 Plugin (ONNX Runtime Version) ⭐ Recommended
 
-A Umi-OCR plugin based on [PaddleOCR 3.7.0](https://github.com/PaddlePaddle/PaddleOCR) + [ONNX Runtime](https://onnxruntime.ai/), utilizing the latest **PP-OCRv6** model.
+A Umi-OCR plugin based on [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) 3.7.x / 3.8.x + [ONNX Runtime](https://onnxruntime.ai/), utilizing the latest **PP-OCRv6** model.
 
 ## Features
 
@@ -25,8 +25,10 @@ A Umi-OCR plugin based on [PaddleOCR 3.7.0](https://github.com/PaddlePaddle/Padd
 - **RTX 50 Series Support (v2.1 New)**: Blackwell (sm_120) GPUs are automatically routed to the dedicated CUDA 13 install script (with sm_120 kernels) — no manual configuration needed.
 - **Adjustable CPU Threads**: Exposes the ONNX Runtime inference thread count. Lowering it significantly reduces memory usage (each thread allocates an independent workspace buffer) without affecting accuracy.
 - **Performance Optimization**: Enables the highest level of ONNX Runtime graph optimization + memory mode to fully utilize multi-core CPUs.
-- **Dynamic GPU VRAM Allocation**: Adaptively allocates the ORT CUDA arena limit based on total GPU VRAM (Small 50% / Medium 65%). For 8GB cards, it stabilizes around 5.8GB, preventing VRAM saturation.
+- **Dynamic GPU VRAM Allocation**: Adaptively allocates the ORT CUDA arena limit based on total GPU VRAM (75% for both Small and Medium), preventing VRAM saturation.
 - **VRAM Fragmentation Protection**: Automatically clears GPU cache (paddle/torch) after each page. Rebuilds the ORT session every 50 pages to release BFC arena fragments, preventing `BFCArena::AllocateRawInternal` errors at the end of long PDFs; automatically rebuilds the session and retries the current page upon encountering this error.
+- **Layout Analysis with PP-DocLayoutV4 (New in v2.2)**: Detects the layout of a document page (25 categories such as document title, paragraph title, body text, tables and figures) and its reading order. Adds the `runLayoutPath` / `runLayoutBytes` / `runLayoutBase64` API methods; with "Layout Reading Order" enabled, normal recognition results are output in document reading order, which suits multi-column pages and documents mixing text and figures. The layout model is loaded on demand (~137MB) and requires paddleocr 3.8.0 or later.
+- **Large Pages Downscaled Before Recognition (New in v2.2)**: Pages whose long side exceeds "Large-page Detection Size Limit" (default 2400) are proportionally reduced before recognition and the coordinates are mapped back to the original image, which lowers VRAM use on full-page scans.
 - **UTF-8 Encoding**: Fixes Chinese character encoding issues on Windows.
 
 ## Environment Requirements
@@ -125,8 +127,8 @@ Installation takes approximately 1-5 minutes (depending on network speed; first 
 >
 > | Model Size | VRAM % | 8GB Card Example | 12GB Card Example |
 > |---------|---------|-------------|--------------|
-> | Small (Fast) | 50% | 4.0GB | 6.0GB |
-> | Medium (High Acc) | 65% | 5.2GB | 7.8GB |
+> | Small (Fast) | 75% | 6.0GB | 9.0GB |
+> | Medium (High Acc) | 75% | 6.0GB | 9.0GB |
 >
 > The remaining VRAM is reserved for cuDNN workspace, CUDA context, paddle cache, etc., to avoid "bad allocation" or CUDA error 999. GPU cache is also cleared after each page to prevent VRAM fragmentation in multi-page PDFs.
 
@@ -195,7 +197,8 @@ Select the model size in the plugin settings:
 
 | Setting | Default | Description |
 |--------|--------|------|
-| Limit Image Side Length | 960 | Reducing this (e.g., to 640) can significantly increase speed but may lower accuracy for small text. |
+| Limit Image Side Length | 960 | Images whose short side is smaller than this value are enlarged to it before text detection; larger images are left as they are. Reducing this (e.g., to 640) can significantly increase speed but may lower accuracy for small text. |
+| Large-page Detection Size Limit | 2400 | Pages whose long side exceeds this value (such as full-page scans) are proportionally reduced before recognition, and coordinates are mapped back to the original image afterwards. Lowering it reduces VRAM use and speeds things up, but very small text may be recognised slightly less accurately; choose "No downscaling" to recognise at the original size (highest VRAM use). |
 | Recognition Batch Size | 6 | Increasing this (e.g., to 16) can improve multi-line text throughput without affecting accuracy. |
 | CPU Threads | 0 (Auto) | ONNX Runtime inference thread count. 0 = use all CPU cores; lowering (e.g., to 4~8) reduces memory usage without affecting accuracy. |
 | Enable Text Detection | On | Can be disabled for single-line plain text images to skip detection and accelerate process. |
@@ -203,6 +206,7 @@ Select the model size in the plugin settings:
 | PDF Text Layer Fine Align | Off | Only needed for PDF dual-layer documents. Provides 0.05/0.08/0.12 presets and "Custom" float input (0~0.5), recommended 0.08. |
 | Table Recognition | Off | When enabled, auto-detects tables and outputs table-formatted text (HTML/TSV). First use auto-downloads table models (~131MB). |
 | Table Output Format | HTML | Table text format: HTML (table source) / TSV (tab-separated, paste into Excel to form a table) / Off. Only effective when "Table Recognition" is enabled. |
+| Layout Reading Order | Off | When enabled, each page is first analysed with PP-DocLayoutV4 and the text blocks are then output in reading order (each block carries its layout category in the `layout` field). The layout model (~137MB) is downloaded on first use and adds about 0.3-3 s per page; requires paddleocr 3.8.0 or later. |
 
 ### Table Recognition (v1.9 New)
 
@@ -239,6 +243,37 @@ Two new settings have been added below "Vertical Text Mode" in the plugin settin
 
 When enabled, detected tables in the recognition results are output as a **single text block** (`is_table: true`); cell text within the table region is not output again; text outside tables retains the original line-by-line output. In Vertical Text Mode, table blocks participate in reordering as a whole.
 
+### Layout Analysis with PP-DocLayoutV4 (New in v2.2)
+
+The plugin can run **PP-DocLayoutV4** to analyse the layout of a page: a single forward pass returns the layout regions (25 categories such as document title, paragraph title, body text, tables, figures, charts, formulas, headers and footers, and seals), a four-point box for each region, and the model's predicted **reading order**. The layout model is loaded on demand, downloaded automatically on first use (about 137MB), and unloaded after 60 seconds idle; when unused it takes no memory or VRAM.
+
+**How to call it** (additional API methods, similar to `runTablePath`):
+
+| Method | Parameter | Description |
+|------|------|------|
+| `runLayoutPath(imgPath)` | Image file path | Layout analysis |
+| `runLayoutBytes(imageBytes)` | Image bytes | Layout analysis |
+| `runLayoutBase64(imageBase64)` | Image Base64 string | Layout analysis |
+
+**Return structure**: `{"code": 100, "data": {"width": 1240, "height": 1754, "regions": [...], "deformation": [...]}}`
+
+- `data.width` / `data.height`: page size; all coordinates in `regions` are original-image pixels at that size
+- `data.regions`: list of layout regions in reading order, each containing:
+  - `label` / `label_zh`: category (English identifier / Chinese name), for example `doc_title` (document title), `paragraph_title` (paragraph title), `text` (text), `table` (table), `image` (figure)
+  - `class_id`, `score`: category id and confidence
+  - `box`: `[x1, y1, x2, y2]` axis-aligned bounding box
+  - `polygon`: four-point box `[[x, y] × 4]`, which fits the region better than the bounding box on skewed pages
+  - `order`: position in the reading order, starting from 1; categories that do not take part in the reading order (tables, figures, headers and footers, and so on) are `null` and are placed at the end of the list
+- `data.deformation`: page deformation predicted by the model, `[roll angle, quadrant confidence, shear angle, keystone x, keystone y]`, a rough indication of how much the page is skewed
+
+**"Layout Reading Order" setting**: when enabled in the plugin settings, the results of normal recognition (`runPath` / `runBytes` / `runBase64`) are output in document reading order. The page is recognised and analysed once, and each text block is then assigned to the layout region containing it and sorted, so the recognised text is unchanged and only the order differs; each text block also carries a `layout` field with its layout category. It is off by default and can be combined with "Table Recognition", in which case tables are still output as a single block.
+
+> **Requirements and notes**
+>
+> - Requires **paddleocr 3.8.0 or later** (PP-DocLayoutV4 is available from paddlex 3.8.0). On older versions the layout analysis command returns an error asking you to run `install.bat` again, while the "Layout Reading Order" switch falls back to the normal order and recognition is unaffected.
+> - With "Layout Reading Order" enabled, each page runs one extra layout analysis; the time depends on the hardware (about 0.3-3 s per page on CPU). There is no need to enable it for simple images such as screenshots or single lines of text.
+> - Umi-OCR's own text post-processing groups and merges the text blocks again after the plugin returns them. When a paragraph-merging mode is used, the final output order follows Umi-OCR's layout result.
+
 ### Performance Optimization Tips
 
 - **Daily screenshots**: Select `small` + `Limit image side length 640` + `Batch size 16` for maximum speed.
@@ -256,7 +291,7 @@ This plugin runs as a resident subprocess; memory stays occupied after the model
 - **Lower "Recognition Batch Size"**: A larger batch means larger intermediate tensors per inference. CPU mode recommends keeping the default 6.
 - **Lower "Memory Limit"** (global setting): Default 8192MB; the engine subprocess auto-restarts to release memory when RSS exceeds this value. On memory-constrained machines, lower it to 2048~4096MB.
 - **Choose the small model**: The small model is smaller than medium, uses less memory, and is ~3x faster.
-- **Periodic Rebuild**: The plugin rebuilds the ORT session every 50 pages to release memory fragments (CUDA releases the BFC arena; CPU releases the ORT arena), so memory does not keep growing on long PDFs. The DirectML backend's VRAM is allocated on demand by the DX12 driver and does not need rebuilding.
+- **Periodic Rebuild**: The plugin rebuilds the ORT session periodically to release accumulated buffers (every 50 pages on CUDA / CPU, releasing the BFC arena / ORT arena; every 30 pages on DirectML, returning the pooled VRAM), so memory does not keep growing on long PDFs.
 
 ## Architecture Overview
 
@@ -296,8 +331,10 @@ umi_plugin_v6/
         │   └── inference.onnx
         ├── PP-DocLayout_plus-L_onnx/ ← Table recognition: layout analysis (~124MB, downloaded on first table recognition)
         │   └── inference.onnx
-        └── SLANet_plus_onnx/         ← Table recognition: cell structure (~7.4MB)
+        ├── SLANet_plus_onnx/         ← Table recognition: cell structure (~7.4MB)
             └── inference.onnx
+        └── PP-DocLayoutV4_onnx/      ← Layout analysis (~137MB, downloaded on first use)
+                └── inference.onnx
 ```
 
 > Only the models for the user's selected size are downloaded; both sizes are not downloaded simultaneously.
@@ -521,6 +558,28 @@ To use "Fast" mode, you must download the PP-OCRv5 mobile_rec model:
 ---
 
 ## Changelog
+
+### v2.2.0
+
+- **Layout analysis with PP-DocLayoutV4**: detects the layout of a document page (25 categories such as document title, paragraph title, body text, tables and figures), a four-point box for each region, and the reading order.
+  - New plugin API methods `runLayoutPath` / `runLayoutBytes` / `runLayoutBase64`, returning `{code, data: {width, height, regions, deformation}}`.
+  - New "Layout Reading Order" setting (off by default): when enabled, normal recognition results are output in document reading order and each text block carries a `layout` category; the recognised text is unchanged.
+  - The layout model is loaded lazily and unloaded after 60 seconds idle, and reuses the OCR engine configuration (CUDA / DirectML / CPU). Requires paddleocr 3.8.0 or later; on older versions it falls back to the normal reading order.
+  - The output conventions follow SimdPaddleOCR and Umi-OCR-PPOCRv6: regions are numbered in reading order, categories that do not take part in the order are placed last, and the page is recognised once before text lines are assigned to layout regions.
+- **Performance and memory**:
+  - `gc.freeze()` is called after the engine warm-up, so the garbage collection at the end of each page no longer scans the loaded models and libraries (about 55-75 ms less per page, measured on CPU with the small model). The engine is unfrozen before a rebuild so that replaced models can be reclaimed.
+  - base64 input (screenshots and the like) is decoded in memory and passed straight to recognition instead of being written to a temporary file; in table mode the image is decoded only once.
+- **CUDA convolution algorithm search changed to HEURISTIC** (previously DEFAULT): DEFAULT uses cuDNN's default convolution algorithms, which are very slow. Measured on an RTX 3070 Ti Laptop (onnxruntime-gpu 1.23.2), whole-page recognition on the GPU with the small model dropped from 938 ms to 204 ms (3-line image) and from 3498 ms to 1065 ms (40-line page); with the medium model it dropped from 2492 ms to 306 ms and from 6715 ms to 1258 ms, with identical recognised text. Both models were verified on 64 input sizes (including near-blank pages) without errors. If a particular GPU or runtime combination raises cuDNN errors because of this, the plugin automatically falls back to DEFAULT and rebuilds the engine during warm-up or recognition, so behaviour stays as before.
+  - The periodic engine rebuild interval for CUDA / CPU was adjusted from every 30 pages to every 50 pages (DirectML stays at 30). Measurements show that a rebuild only returns buffers that have accumulated and are no longer in use; it does not change the VRAM actually needed during recognition: VRAM drops after a rebuild and is back at its previous level within 1-3 pages. One rebuild takes 1.2-1.7 s.
+- **CUDA VRAM cap raised**: `gpu_mem_limit` was raised from 50% (small) / 65% (medium) of total VRAM to 75% for both (6.0GB per inference session on an 8GB card). The cap applies to each inference session separately. If other programs on the same GPU use a lot of VRAM and speed drops noticeably, lower "Recognition Batch Size".
+- **Large pages are downscaled before recognition**: new "Large-page Detection Size Limit" setting (default 2400; "No downscaling" is available). Pages whose long side exceeds the limit are proportionally reduced first, and the coordinates of text blocks, table blocks and layout regions are mapped back to the original image afterwards. Previously full-page scans were always processed at their original size: with the medium model, a 2480×3508 page (about a 300dpi A4) added about 5.4GB of VRAM, versus about 3.3GB when reduced to a long side of 2400, and page time on the GPU fell by about 10% (measured on an RTX 3070 Ti). The cost is slightly lower accuracy for very small text: character similarity went from 0.975 to 0.973 for 22px text and from 0.9747 to 0.9737 for 36px text.
+  - The description of "Limit Image Side Length" was corrected at the same time: it actually enlarges images whose short side is below the value before detection, rather than compressing large images.
+- **Dependencies**: the install scripts now pin paddleocr to `>=3.7.0,<3.9`. The plugin relies on paddlex internals, and the previous unbounded `--upgrade` would install an untested version as soon as a new release came out. Both 3.7.0 and 3.8.0 passed testing. Users of an older version can upgrade to 3.8.x by running `install.bat` again; without the upgrade everything else works as before and only layout analysis is unavailable.
+- **Tests and continuous integration**: added GitHub Actions (`ci.yml`) that runs five tests on every push, none of which needs an OCR runtime: table pipeline lifecycle (13 cases), layout reading order and layout model lifecycle (19), cuDNN algorithm search and its fallback (8), large-page downscaling and coordinate mapping (13), and configuration mapping consistency (6). The last one uses `ast` to check that the settings UI, the server arguments and the i18n file agree; it would have caught the earlier mapping regression that disabled the table switch (`ecc8c12`).
+- **Fixes**:
+  - The periodic-rebuild case in `test_table_lifecycle.py` was out of date: it hard-coded the rebuild interval, which no longer matched the value used in the code, so the test kept failing. It now reads the interval constants from the code.
+  - Five i18n problems: the translation keys of the "Table Output Format" and "Custom alignment ratio" tooltips differed from the source text in their quote characters, so those tooltips appeared in Chinese in English, Traditional Chinese and Japanese UIs; the English translation of "Enable text detection" was split into two columns by an unescaped comma, so Traditional Chinese UIs showed half an English sentence; two vertical-text log translations lacked their placeholders.
+  - The documentation's description of periodic rebuilds did not match the actual behaviour (for example, it said DirectML needed no rebuild) and was corrected: CUDA / CPU rebuild every 50 pages and DirectML every 30 pages.
 
 ### v2.1.2
 

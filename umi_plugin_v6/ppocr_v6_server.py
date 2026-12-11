@@ -8,7 +8,6 @@ import os
 import json
 import argparse
 import base64
-import tempfile
 import gc
 import time
 
@@ -57,6 +56,49 @@ _table_no_table_streak = 0           # 连续无表格页数（检测到表格�
 _table_last_used = 0.0               # 上次使用/创建表格管道的时间（time.monotonic）
 _table_destroy_cooldown_until = 0.0  # 销毁冷却截止时间
 
+# 版面分析（PP-DocLayoutV4，懒加载）：首次收到版面命令，或开启「版面阅读顺序」后
+# 首次识别时才创建模型；空闲 _LAYOUT_IDLE_TIMEOUT 秒即销毁，不常驻占用内存/显存。
+_layout_model = None
+_layout_last_used = 0.0              # 上次使用/创建版面模型的时间（time.monotonic）
+_layout_mode = False                 # 「版面阅读顺序」开关：True 时 run_ocr 按版面重排文本块
+# 大页面检测尺寸上限：长边超过该值的页面先等比缩小再做检测，识别后把坐标换算回原图；
+# 0 表示不缩小。medium 模型处理 2480x3508（约 300dpi 的 A4）页面时，不缩小的显存增量
+# 约 5.4GB，缩小到长边 2400 后约 3.3GB，单页耗时也下降约 10%；代价是很小的文字识别
+# 准确率略降（RTX 3070 Ti 实测：22px 文字的字符相似度 0.975 -> 0.973，36px 文字
+# 0.9747 -> 0.9737）。长边不超过该值的图片不受影响。
+_max_det_side = 2400
+_LAYOUT_IDLE_TIMEOUT = 60.0
+# PP-DocLayoutV4 自 paddlex 3.8.0 起提供
+_LAYOUT_MIN_PADDLEX = (3, 8)
+# PP-DocLayoutV4 的 25 个版面类别及中文名（class id 即字典顺序）
+_LAYOUT_LABELS_ZH = {
+    "abstract": "摘要",
+    "algorithm": "算法",
+    "aside_text": "旁注",
+    "chart": "图表",
+    "content": "正文内容",
+    "display_formula": "行间公式",
+    "doc_title": "文档标题",
+    "figure_title": "图题",
+    "footer": "页脚",
+    "footer_image": "页脚图片",
+    "footnote": "脚注",
+    "formula_number": "公式编号",
+    "header": "页眉",
+    "header_image": "页眉图片",
+    "image": "图片",
+    "inline_formula": "行内公式",
+    "number": "数字",
+    "paragraph_title": "段落标题",
+    "reference": "参考文献",
+    "reference_content": "参考内容",
+    "seal": "印章",
+    "table": "表格",
+    "text": "文本",
+    "vertical_text": "竖排文本",
+    "vision_footnote": "可见脚注",
+}
+
 
 def _setup_nvidia_dlls():
     """把 pip 安装的 nvidia CUDA/cuDNN DLL 路径加入搜索路径（GPU 加速所需）。
@@ -95,24 +137,32 @@ _engine = None  # 推理引擎名称（"onnxruntime" / "paddle" / None）
 _gpu_backend = None  # GPU 后端类型："cuda" / "directml" / None（CPU 或无引擎）
 _init_args = None  # 保存 init_ocr 的 args，供周期性重建 ORT session 使用
 _page_count = 0  # 已处理页数计数器，达阈值时重建 session 释放 BFC arena 碎片
-# 每 N 页重建一次 ORT session，强制释放 BFC arena 累积的显存碎片。
-# 8GB 显卡建议 50；更小显存可调小至 30，更大显存可调大到 100。
-# 本机实测：系统 commit 内存紧张时（32GB 内存 + 8GB 页面文件），第 41 页出现
-# numpy Unable to allocate 报错，50 页重建来不及。调小至 30 提前释放累积内存。
-_REBUILD_PAGE_THRESHOLD = 30
-# DirectML 后端周期重建阈值：DML 的 DmlExecutionProvider 使用 pooled allocator
+# 每 N 页重建一次 ORT session，释放 arena 中随输入形状累积的缓冲（CUDA 为 BFC arena，
+# CPU 为 ORT CPU arena）。
+# v2.2 调整为 50（v1.5 为 50，之后一段时间为 30）。实测重建只能归还“累积但不再使用”
+# 的缓冲，改变不了识别时的实际占用：重建后显存回落，再识别 1~3 页即回到原有水平
+# （RTX 3070 Ti，CUDA：small 模型整页约 1.3GB，medium 模型处理 2480x3508 的大页面
+# 约 5.4GB）；同一进程内重建也不会残留旧会话。内存方面，8 种页面尺寸交替处理 160 页，
+# 内存在前 20 页后即趋于稳定（之后系统内存仅增加约 13MB）。一次重建耗时 1.2~1.7 秒，
+# 每 50 页一次的开销约为 2%~6%。显存碎片导致的 BFC 分配失败另有“出错后自动重建并
+# 重试”兜底（见 run_ocr）。
+_REBUILD_PAGE_THRESHOLD = 50
+# DirectML 后端周期重建阈值：DmlExecutionProvider 使用 pooled allocator
 # 池化 DX12 堆，长任务会持续累积不归还（表现为显存只增不减）。每 30 页重建一次
-# session 强制归还；比 CUDA/CPU 更激进（DML 无 BFC arena，只能靠销毁 session 释放）。
+# session 强制归还；DML 无 BFC arena，只能靠销毁 session 释放。v2.2 调整 CUDA / CPU
+# 的阈值时未改动它（该问题只在 DirectML 上出现过，且没有 DirectML 环境复测）。
 _REBUILD_PAGE_THRESHOLD_DML = 30
 
 
 def _cleanup_gpu_memory():
     """释放 GPU 显存缓存，防止多页 PDF 识别时显存碎片累积导致 bad allocation"""
-    # gc.collect() 对长驻子进程始终有用（回收 Python 层循环引用垃圾，如 numpy
-    # 结果数组）。CPU 模式下也执行，避免多页 PDF 累积 Python 层垃圾导致内存上涨。
-    # ONNX Runtime session 由 Python 引用计数管理，gc.collect() 会回收无引用的
-    # session 及其显存。不要尝试手动调用 session.run_options.free()——RunOptions
+    # gc 对长驻子进程始终有用（回收 Python 层循环引用垃圾，如 numpy 结果数组）。
+    # CPU 模式下也执行，避免多页 PDF 累积 Python 层垃圾导致内存上涨。
+    # ONNX Runtime session 由 Python 引用计数管理，gc 会回收无引用的 session
+    # 及其显存。不要尝试手动调用 session.run_options.free()——RunOptions
     # 没有公开的 free() 方法，调用会抛 AttributeError 被静默吞掉，实际无效。
+    # 开销控制：init_ocr 预热后已执行 gc.freeze()，paddle/paddlex 导入产生的常驻
+    # 对象都在永久代，这里每页的 gc.collect() 只扫描之后新建的对象。
     gc.collect()
     if not _use_gpu:
         return
@@ -192,8 +242,13 @@ def _rebuild_ocr():
     if _init_args is None:
         return False
     try:
-        # 顺带销毁表格管道（不设冷却，下张图可立即重建检测），释放其占用的显存
+        # init_ocr 结尾执行过 gc.freeze()：被冻结的对象不参与回收，必须先解冻，
+        # 否则下面置空的旧 OCR / 表格管道对象会永久滞留，每次重建泄漏一套模型。
+        gc.unfreeze()
+        # 顺带销毁表格管道与版面模型（表格管道不设冷却，下张图可立即重建检测），
+        # 释放其占用的显存
         _destroy_table_pipeline("engine rebuild", set_cooldown=False)
+        _destroy_layout_model("engine rebuild")
         _ocr = None
         _recognizer = None
         gc.collect()
@@ -210,6 +265,76 @@ def _rebuild_ocr():
     except Exception as e:
         print(f"ORT session rebuild failed: {e}", file=sys.stderr, flush=True)
         return False
+
+
+# cuDNN 卷积算法的选择方式（仅 CUDA 后端）。
+#   HEURISTIC：由 cuDNN 的启发式规则挑选卷积算法。v1.2 为规避 CUDNN_BACKEND_API_FAILED
+#   改用了 DEFAULT（不搜索，直接用 cuDNN 默认算法），但默认算法非常慢：在
+#   RTX 3070 Ti + onnxruntime-gpu 1.23.2 上实测，DEFAULT 下检测 / 识别模型的卷积耗时
+#   是 HEURISTIC 的 5~35 倍，整页识别慢 3~8 倍。v1.4 起 workspace 已统一为最大，
+#   small / medium 模型各在 64 组输入尺寸（含几近空白页）上均未复现该错误。
+#   个别环境若仍不兼容，预热或识别中出现 cuDNN 错误时会自动退回 DEFAULT 并重建
+#   引擎（见 _fallback_conv_algo），之后保持 v2.2 之前的行为。
+_CUDNN_CONV_ALGO_SEARCH = "HEURISTIC"
+_cudnn_conv_algo_search = _CUDNN_CONV_ALGO_SEARCH
+
+
+def _cuda_engine_config():
+    """CUDA 后端的 engine_config（paddlex 会原样传给 ORT InferenceSession）。
+
+    不依赖 onnxruntime 是否已安装，便于在没有 GPU 的环境里做单元测试。
+    """
+    # arena_extend_strategy=kSameAsRequested：按实际需求分配显存，避免默认
+    #   kNextPowerOfTwo 按2的幂分配导致显存碎片化（多页PDF第2页起报 bad allocation）
+    # enable_mem_pattern=False：避免不同页 batch size 变化导致内存模式不匹配
+    # cudnn_conv_use_max_workspace="1"：给 cuDNN 充足 workspace 以找到合法卷积算法。
+    #   small 模型在几近空白页（仅竖线）上，卷积激活值分布异常，workspace="0" 会让
+    #   cuDNN 找不到有效算法而触发 native 崩溃（绕过 Python try/except）。
+    # gpu_mem_limit：按显卡总显存动态分配 ORT CUDA arena 上限（字节），
+    #   small / medium 模型统一为 75%（v2.2 起；此前 small 50%、medium 65%），
+    #   留 25% 给 cuDNN workspace、CUDA context、其他程序等。
+    #   8GB 显卡示例：6.0GB；12GB 显卡示例：9.0GB
+    #   注意：该上限是每个 ORT session 各自计算的（det、rec、表格与版面模型
+    #   各有独立会话），不是整个进程的总额度。
+    gpu_mem_limit = int(_get_gpu_total_memory_gb() * 0.75 * 1024 * 1024 * 1024)
+    return {
+        "device_type": "gpu",
+        "providers": ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        "provider_options": [
+            {
+                "device_id": 0,
+                "gpu_mem_limit": gpu_mem_limit,
+                "arena_extend_strategy": "kSameAsRequested",
+                "cudnn_conv_algo_search": _cudnn_conv_algo_search,
+                "cudnn_conv_use_max_workspace": "1",
+            },
+            {},
+        ],
+        "graph_optimization_level": 99,  # ORT_ENABLE_ALL
+        "enable_mem_pattern": False,
+    }
+
+
+def _is_cudnn_error(msg):
+    """异常信息是否指向 cuDNN / CUDA 执行提供器的卷积执行失败。"""
+    low = str(msg).lower()
+    return "cudnn" in low or "cudaexecutionprovider" in low or "conv node" in low
+
+
+def _fallback_conv_algo(reason):
+    """HEURISTIC 选出的卷积算法在当前环境不可用时，退回 DEFAULT 并重建引擎。
+
+    返回 True 表示已切换且重建成功（调用方可以重试当前页）；不是 CUDA 后端、
+    或者已经处于 DEFAULT 时返回 False。只会从 HEURISTIC 退到 DEFAULT，不会反复切换。
+    """
+    global _cudnn_conv_algo_search
+    if _cudnn_conv_algo_search == "DEFAULT" or _gpu_backend != "cuda" or _engine != "onnxruntime":
+        return False
+    print(f"[ppocr_v6] WARNING: cuDNN rejected the convolution algorithms chosen by "
+          f"cudnn_conv_algo_search=HEURISTIC ({reason}). Falling back to DEFAULT "
+          f"(slower) and rebuilding the engine.", file=sys.stderr, flush=True)
+    _cudnn_conv_algo_search = "DEFAULT"
+    return _rebuild_ocr()
 
 
 def _select_engine(use_gpu, cpu_threads=None, model_size="medium"):
@@ -256,42 +381,7 @@ def _select_engine(use_gpu, cpu_threads=None, model_size="medium"):
     if use_gpu and "CUDAExecutionProvider" in providers:
         # GPU 模式 —— NVIDIA CUDA 后端
         _gpu_backend = "cuda"
-        # arena_extend_strategy=kSameAsRequested：按实际需求分配显存，避免默认
-        #   kNextPowerOfTwo 按2的幂分配导致显存碎片化（多页PDF第2页起报 bad allocation）
-        # enable_mem_pattern=False：避免不同页 batch size 变化导致内存模式不匹配
-        # cudnn_conv_algo_search=DEFAULT：不搜索卷积算法，用cuDNN默认算法
-        #   避免EXHAUSTIVE/HEURISTIC搜索路径触发cuDNN FE的CUDNN_BACKEND_API_FAILED错误
-        # cudnn_conv_use_max_workspace：cuDNN 卷积 workspace 模式（显存大户）
-        #   统一用 "1"：给 cuDNN 充足 workspace 以找到合法卷积算法。
-        #   small 模型在几近空白页（仅竖线）上，卷积激活值分布异常，
-        #   workspace="0" 会导致 cuDNN 找不到有效算法而触发 native 崩溃
-        #   （绕过 Python try/except，表现为进程死亡、GPU 占用归零）。
-        use_max_ws = "1"
-        # gpu_mem_limit：按显卡总显存动态分配 ORT CUDA arena 上限（字节），
-        #   充分发挥不同显卡性能，而非硬编码固定值。
-        #   small 模型：50%（workspace="1" 需更多显存，原 40% 偏紧）
-        #   medium 模型：65%（留 35% 给 cuDNN、CUDA context、paddle 缓存等）
-        #   8GB 显卡示例：small 4.0GB / medium 5.2GB
-        #   12GB 显卡示例：small 6.0GB / medium 7.8GB
-        gpu_total_gb = _get_gpu_total_memory_gb()
-        ratio = 0.65 if model_size == "medium" else 0.50
-        gpu_mem_limit = int(gpu_total_gb * ratio * 1024 * 1024 * 1024)
-        cfg = {
-            "device_type": "gpu",
-            "providers": ["CUDAExecutionProvider", "CPUExecutionProvider"],
-            "provider_options": [
-                {
-                    "device_id": 0,
-                    "gpu_mem_limit": gpu_mem_limit,
-                    "arena_extend_strategy": "kSameAsRequested",
-                    "cudnn_conv_algo_search": "DEFAULT",
-                    "cudnn_conv_use_max_workspace": use_max_ws,
-                },
-                {},
-            ],
-            "graph_optimization_level": 99,  # ORT_ENABLE_ALL
-            "enable_mem_pattern": False,
-        }
+        cfg = _cuda_engine_config()
     elif use_gpu and "DmlExecutionProvider" in providers:
         # GPU 模式 —— DirectML 后端（Intel Arc / AMD 等任意 DirectX 12 GPU）
         # 适用场景：没有 NVIDIA 显卡的用户（如 Intel Core Ultra 集成 Arc 核显、
@@ -438,6 +528,10 @@ def init_ocr(args):
     global _table_mode, _table_format
     _table_mode = bool(getattr(args, "table_mode", False))
     _table_format = str(getattr(args, "table_format", "html") or "html").lower()
+    global _layout_mode
+    _layout_mode = bool(getattr(args, "layout_mode", False))
+    global _max_det_side
+    _max_det_side = max(0, int(getattr(args, "max_det_side", 2400) or 0))
     det = args.det if args.det is not None else True
     cls = args.cls if args.cls is not None else False
     rec_batch_num = args.rec_batch_num or 6
@@ -535,6 +629,18 @@ def init_ocr(args):
               file=sys.stderr, flush=True)
     except Exception as _e:
         print(f"[ppocr_v6] warmup skipped: {_e}", file=sys.stderr, flush=True)
+        if _is_cudnn_error(_e):
+            # HEURISTIC 选出的卷积算法在这个 cuDNN / 显卡组合上不可用：退回 DEFAULT
+            # 重建引擎（重建时会重新预热）。再次失败则维持“预热跳过”，由识别阶段的
+            # 同类处理兜底。
+            _fallback_conv_algo("warmup")
+
+    # 预热完成后把当前所有存活对象移入永久代。此后每页的 gc.collect() 不再逐页
+    # 扫描 paddle/paddlex 导入和模型初始化产生的数十万常驻对象，只扫描之后新建的
+    # 对象。被冻结的对象不再参与回收，所以之后要替换它们之前必须先 gc.unfreeze()
+    # （见 _rebuild_ocr），否则被替换下来的旧模型永远无法释放。
+    gc.collect()
+    gc.freeze()
 
 
 def _get(page, key, default=None):
@@ -654,6 +760,93 @@ def _validate_rec_polys(rec_polys, dt_polys, texts):
         return False
 
 
+class _NoInput(Exception):
+    """识别命令中没有可用的输入（既无 image_path 也无 image_base64）。"""
+
+
+_NO_SCALE = (1.0, 1.0)  # 坐标换算比例（原图坐标 / 送入识别的图像坐标）为 1，即未缩小
+
+
+def _downscale_factor(height, width):
+    """页面长边超过上限时的等比缩小比例（缩小后 / 原图）；不需要缩小时返回 1.0。"""
+    long_side = max(int(height), int(width))
+    if _max_det_side and long_side > _max_det_side:
+        return float(_max_det_side) / long_side
+    return 1.0
+
+
+def _prepare_image(img):
+    """按 _max_det_side 缩小过大的页面，返回 (图像, 坐标换算比例)。
+
+    坐标换算比例为 (sx, sy)，即 原图坐标 = 缩小后图像坐标 * 比例；未缩小时为 (1.0, 1.0)。
+    缩小后的页面在全部识别流程（OCR、表格、版面）中使用同一套坐标，输出前再统一换算回原图。
+    """
+    factor = _downscale_factor(img.shape[0], img.shape[1])
+    if factor >= 1.0:
+        return img, _NO_SCALE
+    import cv2
+    size = (max(int(round(img.shape[1] * factor)), 32), max(int(round(img.shape[0] * factor)), 32))
+    small = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+    return small, (img.shape[1] / float(small.shape[1]), img.shape[0] / float(small.shape[0]))
+
+
+def _scale_points(points, scale):
+    """把点列表 [[x, y], ...] 从缩小后图像坐标换算回原图坐标并取整；未缩小时原样返回。"""
+    if scale == _NO_SCALE or not isinstance(points, (list, tuple)):
+        return points
+    return [[int(round(p[0] * scale[0])), int(round(p[1] * scale[1]))] for p in points]
+
+
+def _scale_xyxy(box, scale):
+    """把 [x1, y1, x2, y2] 从缩小后图像坐标换算回原图坐标；未缩放或结构不符时原样返回。"""
+    if scale == _NO_SCALE or not isinstance(box, (list, tuple)) or len(box) != 4 \
+            or not all(isinstance(v, (int, float)) for v in box):
+        return box
+    return [int(round(box[0] * scale[0])), int(round(box[1] * scale[1])),
+            int(round(box[2] * scale[0])), int(round(box[3] * scale[1]))]
+
+
+def _load_input(cmd):
+    """解析识别命令的输入，返回 (input_data, input_desc, scale)。
+
+    - image_path：长边不超过检测尺寸上限时原样返回路径，由 paddlex 读图；超过上限的
+      页面在这里读入并缩小，以数组形式交给 paddlex。读不到图片尺寸时（例如不是
+      常见的图片格式）也原样返回路径。
+    - image_base64：在内存中解码为 BGR 数组后直接交给 paddlex，不写临时文件。
+      paddlex 的 ReadImage 对 numpy 数组原样透传；这里用的 IMREAD_COLOR 与它
+      按路径读图时的参数相同，所以两种输入的识别结果一致。表格模式下同一条
+      命令里的 OCR 与表格管道共用这一个数组，图片只解码一次。
+    input_desc 只用于提示文本：路径输入为路径本身，base64 输入为 "image_base64"。
+    scale 是坐标换算比例（见 _prepare_image），调用方负责把输出坐标换算回原图。
+    """
+    if "image_path" in cmd:
+        path = cmd["image_path"]
+        try:
+            from PIL import Image
+            with Image.open(path) as im:
+                width, height = im.size
+        except Exception:
+            return path, path, _NO_SCALE
+        if _downscale_factor(height, width) >= 1.0:
+            return path, path, _NO_SCALE
+        import cv2
+        img = cv2.imread(path, cv2.IMREAD_COLOR)
+        if img is None:
+            return path, path, _NO_SCALE
+        img, scale = _prepare_image(img)
+        return img, path, scale
+    if "image_base64" in cmd:
+        import cv2
+        import numpy as np
+        img_bytes = base64.b64decode(cmd["image_base64"])
+        img = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            raise ValueError("image_base64 无法解码为图片（格式不受支持或数据已损坏）")
+        img, scale = _prepare_image(img)
+        return img, "image_base64", scale
+    raise _NoInput()
+
+
 def run_ocr(cmd):
     global _ocr, _recognizer, _page_count, _table_no_table_streak
     if _ocr is None and _recognizer is None:
@@ -663,11 +856,14 @@ def run_ocr(cmd):
     # 表格开关，也能释放残留的表格管道显存（约 0.6GB）。
     if _table_pipe is not None and (time.monotonic() - _table_last_used) >= _TABLE_IDLE_TIMEOUT:
         _destroy_table_pipeline("idle %.0fs" % _TABLE_IDLE_TIMEOUT, set_cooldown=False)
+    # 版面模型同理：空闲超时销毁，用户关闭开关后也能释放其占用的内存/显存
+    if _layout_model is not None and (time.monotonic() - _layout_last_used) >= _LAYOUT_IDLE_TIMEOUT:
+        _destroy_layout_model("idle %.0fs" % _LAYOUT_IDLE_TIMEOUT)
 
-    # 周期性重建 ORT session：按后端选阈值，强制释放显存碎片。
+    # 周期性重建 ORT session：按后端选阈值，释放 arena 中随输入形状累积的缓冲。
     # DirectML 每 30 页重建，归还 DmlExecutionProvider pooled allocator 池化的 DX12 堆
-    # （解决 DML 下显存持续增大、不回收）；CUDA 每 50 页重建释放 BFC arena 碎片，
-    # CPU 每 50 页重建释放 ORT CPU arena 碎片。
+    # （解决 DML 下显存持续增大、不回收）；CUDA / CPU 每 50 页重建一次（阈值由来见
+    # _REBUILD_PAGE_THRESHOLD 的说明），分别释放 BFC arena / ORT CPU arena。
     _page_count += 1
     _rebuild_threshold = _REBUILD_PAGE_THRESHOLD_DML if _gpu_backend == "directml" else _REBUILD_PAGE_THRESHOLD
     if _page_count >= _rebuild_threshold:
@@ -676,19 +872,8 @@ def run_ocr(cmd):
     # BFC arena 失败时自动重建并重试一次。
     # attempt=1 失败 → 重建 session → attempt=2 重跑；attempt=2 再失败则报错。
     for attempt in (1, 2):
-        tmp_path = None
         try:
-            if "image_path" in cmd:
-                input_data = cmd["image_path"]
-            elif "image_base64" in cmd:
-                img_bytes = base64.b64decode(cmd["image_base64"])
-                tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-                tmp.write(img_bytes)
-                tmp.close()
-                input_data = tmp.name
-                tmp_path = tmp.name
-            else:
-                return {"code": 403, "data": "No valid tasks."}
+            input_data, input_desc, scale = _load_input(cmd)
 
             if _det:
                 result = list(_ocr.predict(input_data))
@@ -783,9 +968,23 @@ def run_ocr(cmd):
                         _destroy_table_pipeline(
                             "no-table streak %d" % _TABLE_NO_TABLE_LIMIT, set_cooldown=True)
 
+            # 版面阅读顺序：按 PP-DocLayoutV4 给出的区域名次重排文本块。版面分析失败时
+            # 保持原有输出（降级为普通识别），不影响识别本身。
+            if _layout_mode and data_list:
+                regions = _run_layout_regions(input_data)
+                if regions:
+                    data_list = _reorder_by_layout(data_list, regions)
+                    print(f"[ppocr_v6] layout mode: {len(regions)} region(s), "
+                          f"{len(data_list)} block(s) reordered", file=sys.stderr, flush=True)
+
             if not data_list:
-                return {"code": 101, "data": f'No text found in image. Path:"{input_data}"'}
+                return {"code": 101, "data": f'No text found in image. Path:"{input_desc}"'}
+            # 页面被缩小过时，把所有文本块 / 表格块的坐标换算回原图
+            for item in data_list:
+                item["box"] = _scale_points(item.get("box"), scale)
             return {"code": 100, "data": data_list}
+        except _NoInput:
+            return {"code": 403, "data": "No valid tasks."}
         except Exception as e:
             msg = str(e)
             low = msg.lower()
@@ -805,10 +1004,13 @@ def run_ocr(cmd):
                         "data": "ORT 显存池碎片化，已重建引擎仍失败。请降低'识别批处理数'后重试。"}
             if "bad allocation" in low or "out of memory" in low:
                 return {"code": 902, "data": "GPU 显存不足（bad allocation）。请降低'识别批处理数'后重试。"}
-            if "cudnn" in low or "cudaexecutionprovider" in low or "conv node" in low:
+            if _is_cudnn_error(low):
                 # cuDNN 执行失败：通常是 cuDNN/CUDA 版本与显卡驱动不兼容，
                 # 或 cuDNN 9.x FE 图 API 在特定 GPU 架构上不支持。
-                # 建议用户关闭 GPU 加速改用 CPU 模式（稳定），或更新显卡驱动。
+                # 仍在使用 HEURISTIC 时，先退回 DEFAULT 并重试当前页一次
+                # （见 _fallback_conv_algo）；已退回过则提示用户关闭 GPU 加速或更新驱动。
+                if attempt == 1 and _fallback_conv_algo("inference"):
+                    continue
                 return {
                     "code": 902,
                     "data": "GPU cuDNN 执行失败。请在插件设置中关闭'GPU加速'后重试，"
@@ -816,12 +1018,6 @@ def run_ocr(cmd):
                 }
             return {"code": 902, "data": f"OCR 异常: {e}"}
         finally:
-            # 无论成功还是异常，都清理 base64 临时文件，避免泄漏到 %TEMP%
-            if tmp_path:
-                try:
-                    os.unlink(tmp_path)
-                except Exception:
-                    pass
             _cleanup_gpu_memory()
 
 
@@ -1121,35 +1317,231 @@ def run_table(cmd):
             pipe = _get_table_pipeline()
         except Exception as e:
             return {"code": 902, "data": f"表格识别初始化失败: {e}"}
-        tmp_path = None
         try:
-            if "image_path" in cmd:
-                input_data = cmd["image_path"]
-            elif "image_base64" in cmd:
-                img_bytes = base64.b64decode(cmd["image_base64"])
-                tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-                tmp.write(img_bytes)
-                tmp.close()
-                input_data = tmp.name
-                tmp_path = tmp.name
-            else:
-                return {"code": 403, "data": "No valid tasks."}
+            input_data, input_desc, scale = _load_input(cmd)
             result = list(pipe.predict(input_data))
             if not result:
-                return {"code": 101, "data": f'No table found in image. Path:"{input_data}"'}
+                return {"code": 101, "data": f'No table found in image. Path:"{input_desc}"'}
             data = _collect_table_results(result[0])
             if not data["html"]:
-                return {"code": 101, "data": f'No table found in image. Path:"{input_data}"'}
+                return {"code": 101, "data": f'No table found in image. Path:"{input_desc}"'}
+            for table in data["tables"]:        # 页面被缩小过时，坐标换算回原图
+                table["box"] = _scale_points(table.get("box"), scale)
+                for cell in table["cells"]:
+                    cell["box"] = _scale_xyxy(cell.get("box"), scale)
             return {"code": 100, "data": data}
         finally:
-            if tmp_path:
-                try:
-                    os.unlink(tmp_path)
-                except Exception:
-                    pass
             _cleanup_gpu_memory()
+    except _NoInput:
+        return {"code": 403, "data": "No valid tasks."}
     except Exception as e:
         return {"code": 902, "data": f"表格识别异常: {e}"}
+
+
+def _paddlex_version():
+    """已安装的 paddlex 版本 (major, minor)；取不到时返回 (0, 0)。"""
+    try:
+        import importlib.metadata as _md
+        return tuple(int(p) for p in _md.version("paddlex").split(".")[:2])
+    except Exception:
+        return (0, 0)
+
+
+def _destroy_layout_model(reason):
+    """销毁版面分析模型，释放其占用的内存/显存。"""
+    global _layout_model
+    if _layout_model is None:
+        return
+    _layout_model = None
+    gc.collect()
+    _cleanup_gpu_memory()
+    print(f"[ppocr_v6] layout model destroyed ({reason})", file=sys.stderr, flush=True)
+
+
+def _get_layout_model():
+    """懒加载 PP-DocLayoutV4 版面分析模型（与 OCR 共用引擎配置）。
+
+    PP-DocLayoutV4 一次性给出页面上的版面区域（文档标题、段落标题、正文、表格、
+    图片等 25 类）、每个区域的四点框和阅读顺序。模型自 paddlex 3.8.0 起提供，
+    版本过旧时抛出带升级指引的异常，由调用方转成错误码。
+    """
+    global _layout_model, _layout_last_used
+    if _layout_model is not None:
+        _layout_last_used = time.monotonic()  # 复用时刷新，驱动空闲超时计数
+        return _layout_model
+    ver = _paddlex_version()
+    if ver < _LAYOUT_MIN_PADDLEX:
+        raise RuntimeError(
+            "PP-DocLayoutV4 版面分析需要 paddleocr 3.8.0 及以上（当前 paddlex %d.%d.x），"
+            "请重新运行 install.bat 升级后重试" % ver)
+    from paddlex import create_model
+
+    # 复用 OCR 路径的引擎配置（onnxruntime + 当前 CPU / GPU 后端）
+    engine, engine_config = _select_engine(
+        _use_gpu, _getattr(_init_args, "cpu_threads", None), _table_model_size)
+    kwargs = {"engine": engine}
+    if engine == "onnxruntime":
+        # DirectML 场景：_select_engine 已把 device_type 置为 "cpu"，直接复用即可
+        kwargs["engine_config"] = engine_config
+        if _gpu_backend == "directml":
+            kwargs["device"] = "cpu"
+    print(f"[ppocr_v6] creating layout model (PP-DocLayoutV4, engine={engine})...",
+          file=sys.stderr, flush=True)
+    _layout_model = create_model("PP-DocLayoutV4", **kwargs)
+    _layout_last_used = time.monotonic()  # 创建时记录，作为空闲计时的起点
+    print("[ppocr_v6] layout model ready.", file=sys.stderr, flush=True)
+    return _layout_model
+
+
+def _collect_layout_results(page):
+    """把 PP-DocLayoutV4 的单页结果整理为 {width, height, regions, deformation}。
+
+    paddlex 输出结构（page.json 的 res 字段）：
+      boxes: [{cls_id, label, score, coordinate: [x1,y1,x2,y2], quad: [[x,y]*4], order}]
+      warp_params: [roll_deg, quadrant_conf, shear_deg, kx, ky]（页面形变预测）
+    order 是模型给出的阅读顺序名次（从 1 开始）；表格、图片、页眉页脚等不参与阅读
+    顺序的类别为 None。这里把有名次的区域排在前面并重新编号为 1..N，其余区域排在
+    后面（保持模型给出的相对顺序），与 SimdPaddleOCR、py97 插件的输出约定一致。
+    """
+    res = page.json.get("res", {}) if hasattr(page, "json") else page
+    regions = []
+    for b in res.get("boxes", []) or []:
+        label = str(b.get("label", ""))
+        coord = b.get("coordinate") or []
+        quad = b.get("quad")
+        regions.append({
+            "label": label,
+            "label_zh": _LAYOUT_LABELS_ZH.get(label, label),
+            "class_id": int(b.get("cls_id", -1)),
+            "score": round(float(b.get("score", 0.0)), 4),
+            "box": [int(round(float(v))) for v in coord] if len(coord) == 4 else [],
+            "polygon": [[float(p[0]), float(p[1])] for p in quad] if quad else None,
+            "order": b.get("order"),
+        })
+    ordered = sorted((r for r in regions if r["order"]), key=lambda r: r["order"])
+    unordered = [r for r in regions if not r["order"]]
+    for idx, r in enumerate(ordered, 1):
+        r["order"] = idx
+    width = height = 0
+    try:
+        img = page.get("input_img")
+        height, width = int(img.shape[0]), int(img.shape[1])
+    except Exception:
+        pass
+    warp = res.get("warp_params")
+    return {
+        "width": width,
+        "height": height,
+        "regions": ordered + unordered,
+        "deformation": [float(v) for v in warp] if isinstance(warp, (list, tuple)) else None,
+    }
+
+
+def _run_layout_regions(input_data):
+    """对图片做版面分析，返回按阅读顺序排列的区域列表；失败时返回 None。
+
+    供「版面阅读顺序」开关使用：失败只意味着退回普通识别的输出顺序，不报错。
+    """
+    global _layout_model
+    try:
+        try:
+            model = _get_layout_model()
+        except Exception as e:
+            print(f"[ppocr_v6] layout model init failed: {e}", file=sys.stderr, flush=True)
+            return None
+        result = list(model.predict(input_data))
+        if not result:
+            return None
+        return _collect_layout_results(result[0])["regions"] or None
+    except Exception as e:
+        print(f"[ppocr_v6] layout analysis skipped: {e}", file=sys.stderr, flush=True)
+        return None
+
+
+def run_layout(cmd):
+    """执行版面分析命令：{"image_path" 或 "image_base64", "layout": true}。
+
+    输入与 run_ocr 兼容，输出：
+      {"code": 100, "data": {"width", "height", "regions": [...], "deformation"}}
+    regions 按阅读顺序排列，每项含 label / label_zh / class_id / score / box /
+    polygon / order（见 _collect_layout_results）。
+    """
+    try:
+        try:
+            model = _get_layout_model()
+        except Exception as e:
+            return {"code": 902, "data": f"版面分析初始化失败: {e}"}
+        try:
+            input_data, input_desc, scale = _load_input(cmd)
+            result = list(model.predict(input_data))
+            data = _collect_layout_results(result[0]) if result else None
+        finally:
+            _cleanup_gpu_memory()
+        if not data or not data["regions"]:
+            return {"code": 101,
+                    "data": f'No layout region found in image. Path:"{input_desc}"'}
+        if scale != _NO_SCALE:      # 页面被缩小过时，区域坐标与页面尺寸换算回原图
+            for region in data["regions"]:
+                region["box"] = _scale_xyxy(region.get("box"), scale)
+                region["polygon"] = _scale_points(region.get("polygon"), scale)
+            data["width"] = int(round(data["width"] * scale[0]))
+            data["height"] = int(round(data["height"] * scale[1]))
+        print(f"[ppocr_v6] layout: {len(data['regions'])} region(s)", file=sys.stderr, flush=True)
+        return {"code": 100, "data": data}
+    except _NoInput:
+        return {"code": 403, "data": "No valid tasks."}
+    except Exception as e:
+        return {"code": 902, "data": f"版面分析异常: {e}"}
+
+
+def _center(box):
+    """4 点框的中心点 (x, y)；结构不合法时返回 None。"""
+    try:
+        if len(box) == 4 and all(len(p) == 2 for p in box):
+            return (sum(p[0] for p in box) / 4.0, sum(p[1] for p in box) / 4.0)
+    except Exception:
+        pass
+    return None
+
+
+def _reorder_by_layout(data_list, regions):
+    """按版面阅读顺序重排文本块，并给落入版面区域的文本块标注 "layout" 类别。
+
+    整页只做一次 OCR，再按文本块中心点把它归入所在的版面区域（区域重叠时优先
+    归入参与阅读顺序的区域，其次取面积最小的），不逐区域重复识别。
+
+    排序键为 (名次, 中心 y)：
+      - 所在区域有名次：直接用该名次；
+      - 所在区域无名次（表格、图片、页眉页脚等），或文本块落在所有区域之外：
+        取「中心点位于它上方且有名次的区域数」再加 0.5，即插到第 k 个区域之后。
+    排序是稳定的，同一名次内保持原有顺序。
+    """
+    ordered = [r for r in regions if r.get("order") and len(r.get("box") or []) == 4]
+    center_ys = [(r["box"][1] + r["box"][3]) / 2.0 for r in ordered]
+
+    def fallback_rank(cy):
+        return sum(1 for y in center_ys if y < cy) + 0.5
+
+    for item in data_list:
+        c = _center(item.get("box"))
+        if c is None:
+            item["_rank"] = (float("inf"), 0.0)
+            continue
+        hits = [r for r in regions
+                if len(r.get("box") or []) == 4
+                and r["box"][0] <= c[0] <= r["box"][2] and r["box"][1] <= c[1] <= r["box"][3]]
+        if hits:
+            best = min(hits, key=lambda r: (not r.get("order"),
+                                            (r["box"][2] - r["box"][0]) * (r["box"][3] - r["box"][1])))
+            item["layout"] = best.get("label")
+            rank = best.get("order") or fallback_rank(c[1])
+        else:
+            rank = fallback_rank(c[1])
+        item["_rank"] = (rank, c[1])
+    data_list.sort(key=lambda i: i.get("_rank", (float("inf"), 0.0)))
+    for item in data_list:
+        item.pop("_rank", None)
+    return data_list
 
 
 def main():
@@ -1174,6 +1566,11 @@ def main():
     parser.add_argument("--table_mode", type=lambda x: str(x).lower() in ("1", "true", "yes", "on"), default=False)
     # 表格输出格式：html / tsv / off（off 等效于未开启）
     parser.add_argument("--table_format", type=str, default="html")
+    # 版面阅读顺序（设置界面开关）：0/1 开启后 run_ocr 先做 PP-DocLayoutV4 版面分析，
+    # 再按阅读顺序重排文本块
+    parser.add_argument("--layout_mode", type=lambda x: str(x).lower() in ("1", "true", "yes", "on"), default=False)
+    # 大页面检测尺寸上限（设置界面）：长边超过该值的页面先等比缩小再做检测，0=不缩小
+    parser.add_argument("--max_det_side", type=int, default=2400)
 
     args, _ = parser.parse_known_args()
 
@@ -1194,7 +1591,9 @@ def main():
         except json.JSONDecodeError:
             print(json.dumps({"code": 400, "data": "Invalid JSON"}, ensure_ascii=False), flush=True)
             continue
-        if cmd.get("table"):
+        if cmd.get("layout"):
+            result = run_layout(cmd)
+        elif cmd.get("table"):
             result = run_table(cmd)
         else:
             result = run_ocr(cmd)

@@ -97,7 +97,9 @@ echo   - nvidia-cudnn-cu12 (cuDNN 9.x)
 echo   - nvidia-cufft-cu12, nvidia-curand-cu12, etc.
 echo No manual CUDA/cuDNN installation is needed.
 echo.
-ppocr_v6_env\Scripts\pip install paddleocr "onnxruntime-gpu[cuda,cudnn]>=1.23,<1.27" --upgrade
+REM paddleocr is capped below 3.9: the plugin relies on paddlex internals that are
+REM verified on 3.7.x and 3.8.x (PP-DocLayoutV4 layout analysis needs 3.8+).
+ppocr_v6_env\Scripts\pip install "paddleocr>=3.7.0,<3.9" "onnxruntime-gpu[cuda,cudnn]>=1.23,<1.27" --upgrade
 if errorlevel 1 goto :install_fail
 
 echo.
@@ -171,7 +173,7 @@ exit /b 1
 :install_fail
 echo.
 echo [WARNING] Auto-install failed. Please run manually:
-echo   ppocr_v6_env\Scripts\pip install paddleocr "onnxruntime-gpu[cuda,cudnn]>=1.23,<1.27"
+echo   ppocr_v6_env\Scripts\pip install "paddleocr>=3.7.0,<3.9" "onnxruntime-gpu[cuda,cudnn]>=1.23,<1.27"
 echo.
 pause
 exit /b 1
