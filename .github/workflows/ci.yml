@@ -1,10 +1,12 @@
 name: CI
 
-# 五个 mock/静态测试都不需要 paddleocr、onnxruntime 或 GPU：
+# 六个 mock/静态测试都不需要 paddleocr、onnxruntime 或 GPU：
 #   test_table_lifecycle.py      表格管道生命周期 + 周期重建状态机（需要 numpy）
 #   test_layout_reorder.py       PP-DocLayoutV4 版面阅读顺序重排 + 版面模型生命周期（需要 numpy）
 #   test_conv_algo_fallback.py   cuDNN 卷积算法搜索 HEURISTIC 及其失败时退回 DEFAULT（需要 numpy）
 #   test_downscale.py            大页面先缩小再做识别 + 坐标换算回原图（需要 numpy）
+#   test_dml_adapter.py          DirectML 自动选显卡、失败时退回 0 号显卡、显卡列表日志
+#   test_memory_recovery.py      引擎重建失败恢复 + NumPy/OpenCV 内存不足重试（需要 numpy）
 #   test_config_consistency.py   ExeConfigs / 设置项 / i18n 映射一致性
 # test_tbpu_compat.py 依赖仓库外的 Umi-OCR 源码副本（_tbpu_v215/），不在此运行。
 on:
@@ -47,6 +49,12 @@ jobs:
 
       - name: Large-page downscaling
         run: python test_downscale.py
+
+      - name: DirectML adapter selection
+        run: python test_dml_adapter.py
+
+      - name: Engine rebuild and memory recovery
+        run: python test_memory_recovery.py
 
       - name: Config mapping consistency
         run: python test_config_consistency.py

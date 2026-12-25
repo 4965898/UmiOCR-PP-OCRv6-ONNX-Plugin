@@ -1,4 +1,4 @@
-# UmiOCR PP-OCRv6 ONNX Plugin (v2.2.0)
+# UmiOCR PP-OCRv6 ONNX Plugin (v2.2.1)
 
 This repository contains two versions of the Umi-OCR PaddleOCR plugin:
 
@@ -168,6 +168,12 @@ Installation takes approximately 1-5 minutes (depending on network speed; first 
 >
 > After installation, check "Enable GPU Acceleration" in the Umi-OCR plugin settings. The plugin auto-detects the installed backend: **CUDA first → then DirectML → fallback to CPU if none**. After startup, you can confirm it took effect via the log line `[ppocr_v6] engine=onnxruntime, gpu_backend=directml`.
 >
+> **Which GPU is used** (since v2.2.1): the plugin does not name a GPU; ONNX Runtime picks the highest-performance one. Earlier versions always used device 0, which is the primary display GPU and on dual-GPU laptops is often not the fastest one. On systems where automatic selection is unavailable (for example older Windows builds without `dxcore.dll`), the plugin falls back to device 0. After startup the log contains a `[ppocr_v6] DirectML adapter: ...` line that states the selection mode and lists the adapters in the system with their dedicated memory, for example:
+>
+> ```
+> [ppocr_v6] DirectML adapter: automatic (ONNX Runtime picks the highest-performance GPU). Adapters by DXGI index: [0] Intel(R) Iris(R) Xe Graphics (128 MB dedicated); [1] AMD Radeon RX 6800M (8192 MB dedicated)
+> ```
+>
 > **Note**: `onnxruntime-directml` is mutually exclusive with `onnxruntime` / `onnxruntime-gpu`; only one can be installed in the same virtual environment. `install_directml.bat` uninstalls conflicting packages automatically before installing (since v2.1, no manual uninstall needed). NVIDIA users should still prefer `install_gpu.bat` (CUDA is faster than DirectML).
 >
 > **About Vulkan**: ONNX Runtime does not officially provide a Vulkan Execution Provider, so this plugin cannot support Vulkan like the ncnn engine. However, on Windows, **DirectML already achieves the same cross-vendor GPU acceleration goal as Vulkan** — both support NVIDIA/AMD/Intel Arc/integrated GPUs. The difference is that Vulkan is cross-platform (Linux/macOS) and zero-dependency, while DirectML is Windows-only and requires installing `onnxruntime-directml`. This plugin is Windows-only, so DirectML is sufficient.
@@ -266,12 +272,12 @@ The plugin can run **PP-DocLayoutV4** to analyse the layout of a page: a single 
   - `order`: position in the reading order, starting from 1; categories that do not take part in the reading order (tables, figures, headers and footers, and so on) are `null` and are placed at the end of the list
 - `data.deformation`: page deformation predicted by the model, `[roll angle, quadrant confidence, shear angle, keystone x, keystone y]`, a rough indication of how much the page is skewed
 
-**"Layout Reading Order" setting**: when enabled in the plugin settings, the results of normal recognition (`runPath` / `runBytes` / `runBase64`) are output in document reading order. The page is recognised and analysed once, and each text block is then assigned to the layout region containing it and sorted, so the recognised text is unchanged and only the order differs; each text block also carries a `layout` field with its layout category. It is off by default and can be combined with "Table Recognition", in which case tables are still output as a single block.
+**"Layout Reading Order" setting**: when enabled in the plugin settings, the results of normal recognition (`runPath` / `runBytes` / `runBase64`) are output in document reading order. The page is recognised and analysed once, and each text block is then assigned to the layout region containing it and sorted, so the recognised text is unchanged and only the order differs; each text block also carries a `layout` field with its layout category. It is off by default and can be combined with "Table Recognition", in which case tables are still output as a single block. On pages that contain tables, enable "Table Recognition" as well: without it, the text blocks inside a table are sorted only by the height of their centre, so the left-to-right order of the cells in one row is not guaranteed.
 
 > **Requirements and notes**
 >
 > - Requires **paddleocr 3.8.0 or later** (PP-DocLayoutV4 is available from paddlex 3.8.0). On older versions the layout analysis command returns an error asking you to run `install.bat` again, while the "Layout Reading Order" switch falls back to the normal order and recognition is unaffected.
-> - With "Layout Reading Order" enabled, each page runs one extra layout analysis; the time depends on the hardware (about 0.3-3 s per page on CPU). There is no need to enable it for simple images such as screenshots or single lines of text.
+> - With "Layout Reading Order" enabled, each page runs one extra layout analysis; the time depends on the hardware: about 0.07 s per page once the model is loaded on an RTX 3070 Ti Laptop GPU (CUDA, small model), about 1 s to load the model on first use or after it was unloaded, and about 0.3-3 s per page on CPU. There is no need to enable it for simple images such as screenshots or single lines of text.
 > - Umi-OCR's own text post-processing groups and merges the text blocks again after the plugin returns them. When a paragraph-merging mode is used, the final output order follows Umi-OCR's layout result.
 
 ### Performance Optimization Tips
@@ -558,6 +564,16 @@ To use "Fast" mode, you must download the PP-OCRv5 mobile_rec model:
 ---
 
 ## Changelog
+
+### v2.2.1
+
+- **DirectML now uses the highest-performance GPU**: the DirectML backend previously always used device 0, which is the primary display GPU and on dual-GPU laptops is often not the fastest one. The plugin no longer names a device, so ONNX Runtime picks the highest-performance GPU; where automatic selection is unavailable (for example on systems without `dxcore.dll`) it falls back to device 0, which is the previous behaviour. The table and layout models use the same GPU.
+  - A new startup log line, `[ppocr_v6] DirectML adapter: ...`, states the selection mode and lists the adapters in the system with their dedicated memory.
+  - Tested with onnxruntime-directml 1.24.4, paddleocr 3.8.0 and an RTX 3070 Ti Laptop GPU (the machine has a single discrete GPU): both automatic selection and device 0 recognised normally, the recognised text of each page was identical, and page time was 1.3-1.4 seconds either way. No measurement exists yet for machines with both an integrated and a discrete GPU.
+  - New test `test_dml_adapter.py` (15 checks) that needs no OCR runtime; it is part of CI.
+- **Recovery from memory pressure in long documents**: when NumPy / OpenCV reports `Unable to allocate` / `Insufficient memory`, the plugin rebuilds the engine and retries the current page once. A failed periodic rebuild now returns the real error instead of calling an empty engine, and an unexpectedly missing engine is restored after a 5-second cooldown, preventing every remaining page from failing with `901 engine not initialized`. GPU memory exhaustion (`bad allocation` / `out of memory`) takes the same recovery path; the message distinguishes insufficient GPU memory from insufficient system memory and says so plainly when the retry after a rebuild still fails. New test `test_memory_recovery.py` (11 checks), included in CI.
+- **Layout reading order verified on GPU** (paddleocr 3.8.0, onnxruntime-gpu 1.23.2, RTX 3070 Ti Laptop, CUDA, small model): in v2.2.0 the layout analysis had only been verified end to end on CPU; before this release it was exercised on GPU as well, and OCR, the layout command, "Layout Reading Order" and table recognition all worked. On the test machine, upgrading an existing installation from paddleocr 3.7.0 to 3.8.0 replaced only the `paddleocr` and `paddlex` packages; for the same test pages, the text and coordinates of OCR and table recognition were identical on both versions. Layout analysis takes about 0.07 s per page once the model is loaded.
+  - One known limitation is now written down: with "Layout Reading Order" on and "Table Recognition" off, the left-to-right order of the cells in one table row is not guaranteed; see the "Layout Reading Order" setting above.
 
 ### v2.2.0
 

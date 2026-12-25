@@ -136,6 +136,8 @@ _use_gpu = False
 _engine = None  # 推理引擎名称（"onnxruntime" / "paddle" / None）
 _gpu_backend = None  # GPU 后端类型："cuda" / "directml" / None（CPU 或无引擎）
 _init_args = None  # 保存 init_ocr 的 args，供周期性重建 ORT session 使用
+_last_rebuild_error = None  # 最近一次引擎重建失败原因，供识别接口返回可诊断信息
+_engine_recovery_retry_after = 0.0  # 重建失败后的自动恢复冷却截止时间
 _page_count = 0  # 已处理页数计数器，达阈值时重建 session 释放 BFC arena 碎片
 # 每 N 页重建一次 ORT session，释放 arena 中随输入形状累积的缓冲（CUDA 为 BFC arena，
 # CPU 为 ORT CPU arena）。
@@ -152,6 +154,10 @@ _REBUILD_PAGE_THRESHOLD = 50
 # session 强制归还；DML 无 BFC arena，只能靠销毁 session 释放。v2.2 调整 CUDA / CPU
 # 的阈值时未改动它（该问题只在 DirectML 上出现过，且没有 DirectML 环境复测）。
 _REBUILD_PAGE_THRESHOLD_DML = 30
+# DirectML 是否已退回固定使用 0 号显卡。正常情况下不指定显卡，由 ONNX Runtime 选用
+# 性能最高的那块（见 _directml_engine_config）；这种选法创建引擎失败时置为 True，
+# 之后（含周期重建、表格和版面模型）都固定使用 0 号，不再重复尝试。
+_dml_pin_adapter_zero = False
 
 
 def _cleanup_gpu_memory():
@@ -238,8 +244,10 @@ def _rebuild_ocr():
 
     返回 True 表示重建成功，False 表示失败（调用方应给出错误提示）。
     """
-    global _ocr, _recognizer, _page_count
+    global _ocr, _recognizer, _page_count, _last_rebuild_error, _engine_recovery_retry_after
+    _last_rebuild_error = None
     if _init_args is None:
+        _last_rebuild_error = "初始化参数不存在"
         return False
     try:
         # init_ocr 结尾执行过 gc.freeze()：被冻结的对象不参与回收，必须先解冻，
@@ -261,9 +269,13 @@ def _rebuild_ocr():
             pass
         init_ocr(_init_args)
         _page_count = 0
+        _engine_recovery_retry_after = 0.0
         return True
     except Exception as e:
-        print(f"ORT session rebuild failed: {e}", file=sys.stderr, flush=True)
+        _last_rebuild_error = str(e)
+        # 失败后短时间冷却，避免文档后续页面以很高频率反复重建引擎。
+        _engine_recovery_retry_after = time.monotonic() + 5.0
+        print(f"[ppocr_v6] ORT session rebuild failed: {e}", file=sys.stderr, flush=True)
         return False
 
 
@@ -337,6 +349,31 @@ def _fallback_conv_algo(reason):
     return _rebuild_ocr()
 
 
+def _directml_engine_config(pin_adapter_zero=False):
+    """DirectML 后端的 engine_config（paddlex 会原样传给 ORT InferenceSession）。
+
+    默认不指定 device_id：ONNX Runtime 会自行挑选性能最高的显卡（需要系统的
+    dxcore.dll）。指定 device_id 时，这个编号是 DXGI 适配器编号，0 号是主显示
+    显卡——在双显卡笔记本上往往是核显而不是独显（v2.2.1 之前固定传 0）。
+    pin_adapter_zero=True 时固定使用 0 号，用于自动选择不可用的系统。
+
+    DirectML 显存由 DX12 驱动管理，无 BFC arena / gpu_mem_limit 概念，也不需要
+    cuDNN 相关参数。enable_mem_pattern=False：与 CUDA 同理，避免不同页 batch size
+    变化导致内存模式不匹配。
+    不依赖 onnxruntime 是否已安装，便于在没有 GPU 的环境里做单元测试。
+    """
+    return {
+        "device_type": "cpu",
+        "providers": ["DmlExecutionProvider", "CPUExecutionProvider"],
+        "provider_options": [
+            {"device_id": 0} if pin_adapter_zero else {},
+            {},
+        ],
+        "graph_optimization_level": 99,  # ORT_ENABLE_ALL
+        "enable_mem_pattern": False,
+    }
+
+
 def _select_engine(use_gpu, cpu_threads=None, model_size="medium"):
     """自动选择推理引擎。优先 onnxruntime（轻量），未安装则回退 paddle。
 
@@ -397,19 +434,7 @@ def _select_engine(use_gpu, cpu_threads=None, model_size="medium"):
         # 覆盖为 "cpu"（本插件安装的是 CPU 版 paddlepaddle，is_compiled_with_cuda()
         # 为 False），因此 DirectML 推理不受影响。
         _gpu_backend = "directml"
-        # DirectML 显存由 DX12 驱动管理，无 BFC arena / gpu_mem_limit 概念，
-        # 也不需要 cuDNN 相关参数。enable_mem_pattern=False：与 CUDA 同理，
-        # 避免不同页 batch size 变化导致内存模式不匹配。
-        cfg = {
-            "device_type": "cpu",
-            "providers": ["DmlExecutionProvider", "CPUExecutionProvider"],
-            "provider_options": [
-                {"device_id": 0},
-                {},
-            ],
-            "graph_optimization_level": 99,  # ORT_ENABLE_ALL
-            "enable_mem_pattern": False,
-        }
+        cfg = _directml_engine_config(_dml_pin_adapter_zero)
     else:
         # CPU 模式：图优化最高级 + 内存模式（CPU 推理稳定提速，无副作用）
         _gpu_backend = None
@@ -488,6 +513,91 @@ def _verify_gpu_session(ocr_or_recognizer, det=True):
         pass
 
 
+def _list_dxgi_adapters():
+    """枚举本机的 DirectX 显卡适配器，返回 [(名称, 专用显存字节数)]，按 DXGI 编号排列。
+
+    只用于在 DirectML 模式下向日志列出显卡。通过 ctypes 调用 DXGI，不依赖第三方
+    库；非 Windows 或任何一步出错都返回空列表，不影响识别。
+    """
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _AdapterDesc(ctypes.Structure):
+            # DXGI_ADAPTER_DESC：128 个宽字符的名称、4 个 UINT、3 个 SIZE_T
+            _fields_ = [("Description", wintypes.WCHAR * 128), ("VendorId", wintypes.DWORD),
+                        ("DeviceId", wintypes.DWORD), ("SubSysId", wintypes.DWORD),
+                        ("Revision", wintypes.DWORD), ("DedicatedVideoMemory", ctypes.c_size_t),
+                        ("DedicatedSystemMemory", ctypes.c_size_t),
+                        ("SharedSystemMemory", ctypes.c_size_t)]
+
+        def _method(obj, index, restype, *argtypes):
+            # COM 对象的方法按虚函数表索引调用（IUnknown 的 3 个方法占 0~2 号）：
+            # 12 = IDXGIFactory1::EnumAdapters1，8 = IDXGIAdapter::GetDesc，2 = Release
+            vtable = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+            return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtable[index])
+
+        # IDXGIFactory1 的 IID：{770aae78-f26f-4dba-a829-253c83d1b387}
+        iid = (ctypes.c_ubyte * 16).from_buffer_copy(
+            bytes.fromhex("78ae0a77" "6ff2" "ba4d" "a829253c83d1b387"))
+        create_factory = ctypes.WinDLL("dxgi").CreateDXGIFactory1
+        create_factory.restype = ctypes.c_long
+        factory = ctypes.c_void_p()
+        if create_factory(ctypes.byref(iid), ctypes.byref(factory)) != 0 or not factory.value:
+            return []
+        try:
+            adapters = []
+            for index in range(16):
+                adapter = ctypes.c_void_p()
+                hr = _method(factory, 12, ctypes.c_long, ctypes.c_uint,
+                             ctypes.POINTER(ctypes.c_void_p))(factory, index, ctypes.byref(adapter))
+                if hr != 0 or not adapter.value:
+                    break
+                try:
+                    # 缓冲区远大于结构体：实测这个调用会写到结构体末尾之后
+                    buf = (ctypes.c_ubyte * 1024)()
+                    desc = ctypes.cast(ctypes.addressof(buf) + 256, ctypes.POINTER(_AdapterDesc))
+                    if _method(adapter, 8, ctypes.c_long, ctypes.c_void_p)(adapter, desc) == 0:
+                        adapters.append((desc.contents.Description,
+                                         int(desc.contents.DedicatedVideoMemory)))
+                finally:
+                    _method(adapter, 2, ctypes.c_ulong)(adapter)
+            return adapters
+        finally:
+            _method(factory, 2, ctypes.c_ulong)(factory)
+    except Exception:
+        return []
+
+
+def _describe_dxgi_adapters(adapters):
+    """把 _list_dxgi_adapters 的结果写成一行，名称和显存都相同的相邻项合并编号。"""
+    groups = []
+    for index, (name, dedicated) in enumerate(adapters):
+        if groups and groups[-1][1] == (name, dedicated):
+            groups[-1][0].append(index)
+        else:
+            groups.append(([index], (name, dedicated)))
+    parts = []
+    for indexes, (name, dedicated) in groups:
+        label = str(indexes[0]) if len(indexes) == 1 else "%d-%d" % (indexes[0], indexes[-1])
+        memory = "%d MB dedicated" % (dedicated // (1024 * 1024)) if dedicated else "no dedicated memory"
+        parts.append("[%s] %s (%s)" % (label, name, memory))
+    return "; ".join(parts)
+
+
+def _log_dml_adapters():
+    """DirectML 模式下，把显卡的选择方式和本机的显卡列表写入日志。"""
+    listing = _describe_dxgi_adapters(_list_dxgi_adapters())
+    if _dml_pin_adapter_zero:
+        mode = "device 0 (the primary display adapter)"
+    else:
+        mode = "automatic (ONNX Runtime picks the highest-performance GPU)"
+    suffix = " Adapters by DXGI index: " + listing if listing else ""
+    print("[ppocr_v6] DirectML adapter: " + mode + "." + suffix, file=sys.stderr, flush=True)
+
+
 def parse_config(args):
     config = {"model_size": "small", "lang": "ch"}
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -511,6 +621,7 @@ def parse_config(args):
 
 def init_ocr(args):
     global _ocr, _recognizer, _det, _use_gpu, _shrink_ratio, _engine, _gpu_backend, _init_args
+    global _dml_pin_adapter_zero
     _init_args = args  # 保存以供周期性重建 ORT session 使用
     global _drop_score
     _drop_score = max(0.0, float(getattr(args, "drop_score", 0.5) if getattr(args, "drop_score", None) is not None else 0.5))
@@ -567,41 +678,60 @@ def init_ocr(args):
     rec_onnx_dir = os.path.join(script_dir, "models", f"PP-OCRv6_{model_size}_rec_onnx")
     use_local = os.path.isdir(det_onnx_dir) and os.path.isdir(rec_onnx_dir)
 
+    def _construct():
+        # 按当前的 engine_kwargs 创建识别引擎。DirectML 自动选显卡失败时，会换用
+        # 0 号显卡再调用一次（见下方）。
+        global _ocr, _recognizer
+        if det:
+            # 完整管道：文本检测 + 识别
+            # cls（纠正文本方向）映射到 use_textline_orientation
+            ocr_args = {
+                "use_doc_orientation_classify": False,
+                "use_doc_unwarping": False,
+                "use_textline_orientation": cls,
+                "lang": lang,
+                "text_det_limit_side_len": limit_side_len,
+                "text_recognition_batch_size": rec_batch_num,
+            }
+            if use_local:
+                # 本地目录 + 模型名都要传，否则 paddlex 默认用 medium，与 small 目录不匹配
+                ocr_args["text_detection_model_name"] = det_model
+                ocr_args["text_detection_model_dir"] = det_onnx_dir
+                ocr_args["text_recognition_model_name"] = rec_model
+                ocr_args["text_recognition_model_dir"] = rec_onnx_dir
+            else:
+                ocr_args["text_detection_model_name"] = det_model
+                ocr_args["text_recognition_model_name"] = rec_model
+            ocr_args.update(engine_kwargs)
+            _ocr = PaddleOCR(**ocr_args)
+        else:
+            # 仅识别：跳过检测，适合单行文本
+            # TextRecognition 不接受 text_recognition_batch_size / lang 等参数
+            rec_args = {}
+            if use_local:
+                # 本地目录 + 模型名都要传，否则 paddlex 默认用 medium，与 small 目录不匹配
+                rec_args["model_name"] = rec_model
+                rec_args["model_dir"] = rec_onnx_dir
+            else:
+                rec_args["model_name"] = rec_model
+            rec_args.update(engine_kwargs)
+            _recognizer = TextRecognition(**rec_args)
+
     _det = det
-    if det:
-        # 完整管道：文本检测 + 识别
-        # cls（纠正文本方向）映射到 use_textline_orientation
-        ocr_args = {
-            "use_doc_orientation_classify": False,
-            "use_doc_unwarping": False,
-            "use_textline_orientation": cls,
-            "lang": lang,
-            "text_det_limit_side_len": limit_side_len,
-            "text_recognition_batch_size": rec_batch_num,
-        }
-        if use_local:
-            # 本地目录 + 模型名都要传，否则 paddlex 默认用 medium，与 small 目录不匹配
-            ocr_args["text_detection_model_name"] = det_model
-            ocr_args["text_detection_model_dir"] = det_onnx_dir
-            ocr_args["text_recognition_model_name"] = rec_model
-            ocr_args["text_recognition_model_dir"] = rec_onnx_dir
-        else:
-            ocr_args["text_detection_model_name"] = det_model
-            ocr_args["text_recognition_model_name"] = rec_model
-        ocr_args.update(engine_kwargs)
-        _ocr = PaddleOCR(**ocr_args)
-    else:
-        # 仅识别：跳过检测，适合单行文本
-        # TextRecognition 不接受 text_recognition_batch_size / lang 等参数
-        rec_args = {}
-        if use_local:
-            # 本地目录 + 模型名都要传，否则 paddlex 默认用 medium，与 small 目录不匹配
-            rec_args["model_name"] = rec_model
-            rec_args["model_dir"] = rec_onnx_dir
-        else:
-            rec_args["model_name"] = rec_model
-        rec_args.update(engine_kwargs)
-        _recognizer = TextRecognition(**rec_args)
+    try:
+        _construct()
+    except Exception as e:
+        if _gpu_backend != "directml" or _dml_pin_adapter_zero:
+            raise
+        # 自动选择显卡不可用（如系统缺少 dxcore.dll，或没有能用的 DirectX 12 显卡）：
+        # 固定改用 0 号显卡（主显示显卡，即 v2.2.1 之前的行为）再创建一次。这次仍
+        # 失败则抛出这一次的错误。
+        print("[ppocr_v6] WARNING: DirectML could not create the engine with automatic GPU "
+              f"selection ({e}). Falling back to device 0 (the primary display adapter).",
+              file=sys.stderr, flush=True)
+        _dml_pin_adapter_zero = True
+        engine_kwargs["engine_config"] = _directml_engine_config(pin_adapter_zero=True)
+        _construct()
 
     # 验证 ORT session 是否真正使用了 GPU EP（issue #10）。
     # _select_engine 已检查 get_available_providers()，但 session 创建时可能
@@ -609,6 +739,8 @@ def init_ocr(args):
     # 让用户能从日志确认 GPU 是否真正生效。
     if _engine == "onnxruntime" and _gpu_backend:
         _verify_gpu_session(_ocr if _ocr else _recognizer, det=det)
+    if _gpu_backend == "directml":
+        _log_dml_adapters()
 
     # 预热：对刚创建的模型跑一次最简推理，提前完成 ONNX Runtime 的
     # ORT heap arena / CUDA BFC arena 分配与 kernel 编译。否则首次真实识别
@@ -850,7 +982,17 @@ def _load_input(cmd):
 def run_ocr(cmd):
     global _ocr, _recognizer, _page_count, _table_no_table_streak
     if _ocr is None and _recognizer is None:
-        return {"code": 901, "data": "引擎未初始化"}
+        if _init_args is None:
+            return {"code": 901, "data": "引擎未初始化"}
+        # 上一次重建可能因内存不足失败。这里做懒恢复：冷却期内直接返回真实错误，
+        # 冷却过后再试一次，避免整篇文档后续页面永久停在 901。
+        if time.monotonic() < _engine_recovery_retry_after:
+            detail = _last_rebuild_error or "未知错误"
+            return {"code": 902, "data": f"OCR 引擎未初始化，自动恢复冷却中。上次重建失败：{detail}"}
+        print("[ppocr_v6] OCR engine missing; attempting recovery", file=sys.stderr, flush=True)
+        if not _rebuild_ocr():
+            detail = _last_rebuild_error or "未知错误"
+            return {"code": 902, "data": f"OCR 引擎未初始化，自动恢复失败：{detail}"}
 
     # 表格管道生命周期管理（顶层检查）：空闲超时销毁。放在顶层即使用户已关闭
     # 表格开关，也能释放残留的表格管道显存（约 0.6GB）。
@@ -867,7 +1009,9 @@ def run_ocr(cmd):
     _page_count += 1
     _rebuild_threshold = _REBUILD_PAGE_THRESHOLD_DML if _gpu_backend == "directml" else _REBUILD_PAGE_THRESHOLD
     if _page_count >= _rebuild_threshold:
-        _rebuild_ocr()
+        if not _rebuild_ocr():
+            detail = _last_rebuild_error or "未知错误"
+            return {"code": 902, "data": f"ORT 引擎周期重建失败：{detail}"}
 
     # BFC arena 失败时自动重建并重试一次。
     # attempt=1 失败 → 重建 session → attempt=2 重跑；attempt=2 再失败则报错。
@@ -998,12 +1142,32 @@ def run_ocr(cmd):
                     # 重建 session 释放整个 arena，然后重试当前页
                     if _rebuild_ocr():
                         continue  # 进入 attempt=2 重跑
+                    detail = _last_rebuild_error or "未知错误"
                     return {"code": 902,
-                            "data": "ORT 显存池碎片化，引擎重建失败。请降低'识别批处理数'后重试。"}
+                            "data": "ORT 显存池碎片化，引擎重建失败。请降低'识别批处理数'后重试。"
+                                    f"重建错误：{detail}"}
                 return {"code": 902,
                         "data": "ORT 显存池碎片化，已重建引擎仍失败。请降低'识别批处理数'后重试。"}
-            if "bad allocation" in low or "out of memory" in low:
-                return {"code": 902, "data": "GPU 显存不足（bad allocation）。请降低'识别批处理数'后重试。"}
+            # NumPy / OpenCV 的主机内存分配失败不会命中 BFC 关键字，但同样可能通过
+            # 销毁并重建引擎释放 ORT arena 后恢复。首次出现时重建并重试当前页一次。
+            is_host_oom = ("unable to allocate" in low or "insufficient memory" in low
+                           or "outofmemoryerror" in low or "std::bad_alloc" in low)
+            is_gpu_oom = "bad allocation" in low or "out of memory" in low
+            if is_host_oom or is_gpu_oom:
+                if attempt == 1 and _rebuild_ocr():
+                    continue
+                # 提示按错误的来源选择：命中显存关键字仍提示显存不足，只有主机内存
+                # 分配失败（NumPy / OpenCV）才提示系统内存不足
+                if is_gpu_oom:
+                    data = "GPU 显存不足（bad allocation）。请降低'识别批处理数'后重试。"
+                else:
+                    data = ("系统内存不足（NumPy/OpenCV 分配失败）。请降低'识别批处理数'和"
+                            "'CPU线程数'，或增加 Windows 虚拟内存。")
+                if attempt == 1:
+                    data += f"引擎重建失败：{_last_rebuild_error or '未知错误'}"
+                else:
+                    data += "已重建引擎并重试，仍然失败。"
+                return {"code": 902, "data": data}
             if _is_cudnn_error(low):
                 # cuDNN 执行失败：通常是 cuDNN/CUDA 版本与显卡驱动不兼容，
                 # 或 cuDNN 9.x FE 图 API 在特定 GPU 架构上不支持。

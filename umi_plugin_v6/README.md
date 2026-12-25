@@ -1,4 +1,4 @@
-# PaddleOCR PP-OCRv6 Umi-OCR 插件（ONNX Runtime 版）v2.2.0
+# PaddleOCR PP-OCRv6 Umi-OCR 插件（ONNX Runtime 版）v2.2.1
 
 基于 [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) 3.7.x / 3.8.x + [ONNX Runtime](https://onnxruntime.ai/) 的 Umi-OCR 插件，使用最新的 **PP-OCRv6** 模型。
 
@@ -156,6 +156,12 @@ Umi-OCR/
 >
 > 安装完成后，在 Umi-OCR 插件设置中勾选「启用GPU加速」即可。插件自动识别已安装的后端：**CUDA 优先 → 其次 DirectML → 无则降级 CPU**。启动后可在日志中看到 `[ppocr_v6] engine=onnxruntime, gpu_backend=directml` 确认生效。
 >
+> **使用哪块显卡**（v2.2.1 起）：插件不指定显卡，由 ONNX Runtime 选用性能最高的那块。此前固定使用 0 号显卡，而 0 号是主显示显卡，在双显卡的笔记本上往往不是性能最好的那块。自动选择不可用的系统（如缺少 `dxcore.dll` 的旧版 Windows）会自动退回 0 号显卡。启动后日志中有一行 `[ppocr_v6] DirectML adapter: ...`，写明选择方式并列出本机的显卡和专用显存，例如：
+>
+> ```
+> [ppocr_v6] DirectML adapter: automatic (ONNX Runtime picks the highest-performance GPU). Adapters by DXGI index: [0] Intel(R) Iris(R) Xe Graphics (128 MB dedicated); [1] AMD Radeon RX 6800M (8192 MB dedicated)
+> ```
+>
 > **注意**：`onnxruntime-directml` 与 `onnxruntime` / `onnxruntime-gpu` 互斥，同一虚拟环境只能装一个。`install_directml.bat` 会先自动卸载冲突包再安装（v2.1 起无需手动卸载）。NVIDIA 用户仍推荐 `install_gpu.bat`（CUDA 比 DirectML 更快）。
 >
 > **关于 Vulkan**：ONNX Runtime 官方未提供 Vulkan Execution Provider，因此本插件无法像 ncnn 引擎那样支持 Vulkan。但在 Windows 上，**DirectML 已等价实现 Vulkan 的跨厂商 GPU 加速目标**——两者都支持 N卡/A卡/Intel Arc/核显，区别仅在于 Vulkan 跨平台（Linux/macOS）且零依赖，而 DirectML 仅限 Windows 且需装 onnxruntime-directml。本插件为 Windows-only，DirectML 已足够覆盖。
@@ -254,12 +260,12 @@ Umi-OCR/
   - `order`：阅读顺序名次，从 1 开始；表格、图片、页眉页脚等不参与阅读顺序的类别为 `null`，并排在列表末尾
 - `data.deformation`：模型预测的页面形变参数 `[旋转角, 象限置信度, 剪切角, 梯形畸变 x, 梯形畸变 y]`，可用于粗略判断页面是否倾斜
 
-**「版面阅读顺序」设置**：在插件设置中开启后，普通识别（`runPath` / `runBytes` / `runBase64`）的结果会按文档阅读顺序输出。做法是整页只做一次文字识别和一次版面分析，再按位置把每个文本块归入所在的版面区域并排序，因此识别出的文字内容不变，只是顺序不同；每个文本块额外带一个 `layout` 字段，标明所属的版面类别。默认关闭，可与「表格识别」同时开启，表格仍作为一个整体块输出。
+**「版面阅读顺序」设置**：在插件设置中开启后，普通识别（`runPath` / `runBytes` / `runBase64`）的结果会按文档阅读顺序输出。做法是整页只做一次文字识别和一次版面分析，再按位置把每个文本块归入所在的版面区域并排序，因此识别出的文字内容不变，只是顺序不同；每个文本块额外带一个 `layout` 字段，标明所属的版面类别。默认关闭，可与「表格识别」同时开启，表格仍作为一个整体块输出。页面里有表格时建议同时开启「表格识别」：不开时，表格内的文字块只按中心点高度排序，同一行单元格的左右顺序不保证。
 
 > **要求与说明**
 >
 > - 需要 **paddleocr 3.8.0 及以上**（PP-DocLayoutV4 自 paddlex 3.8.0 起提供）。版本过旧时，版面分析命令返回错误并提示重新运行 `install.bat`；「版面阅读顺序」开关则自动退回普通顺序，不影响识别。
-> - 开启「版面阅读顺序」后每页增加一次版面分析，耗时取决于硬件（CPU 上约 0.3~3 秒/页）。截图、单行文字等简单图片没有必要开启。
+> - 开启「版面阅读顺序」后每页增加一次版面分析，耗时取决于硬件：RTX 3070 Ti Laptop（CUDA，small 模型）实测模型加载后约 0.07 秒/页，首次使用或闲置卸载后重新加载模型约 1 秒；CPU 上约 0.3~3 秒/页。截图、单行文字等简单图片没有必要开启。
 > - Umi-OCR 自身的「排版分析」会在插件输出之后再对文本块分组、合并。使用段落合并类的排版模式时，最终输出顺序以 Umi-OCR 的排版结果为准。
 
 ### 性能优化建议
@@ -454,6 +460,16 @@ A: 在 Umi-OCR 的插件设置中切换「模型尺寸」。切换后会重新�
 - [Umi-OCR](https://github.com/hiroi-sora/Umi-OCR) - 免费开源的 OCR 软件
 
 ## 更新日志
+
+### v2.2.1
+
+- **DirectML 自动选用性能最高的显卡**：此前 DirectML 后端固定使用 0 号显卡，而 0 号对应主显示显卡，在双显卡的笔记本上往往不是性能最好的那块。现在插件不再指定显卡，由 ONNX Runtime 选用性能最高的那块；自动选择不可用时（如系统缺少 `dxcore.dll`）自动退回 0 号显卡，行为与此前一致。表格识别和版面分析模型使用同一块显卡。
+  - 启动日志新增一行 `[ppocr_v6] DirectML adapter: ...`，写明选择方式，并列出本机的显卡和专用显存。
+  - 实测环境（onnxruntime-directml 1.24.4、paddleocr 3.8.0、RTX 3070 Ti Laptop，只有一块独立显卡）：自动选择和固定 0 号两种方式都能正常识别，同一页面的识别文字完全相同，单页耗时都在 1.3~1.4 秒。核显加独显的机器上速度是否有变化，目前没有实测数据。
+  - 新增测试 `test_dml_adapter.py`（15 项），不依赖 OCR 运行库，已接入 CI。
+- **长文档内存不足恢复**：NumPy / OpenCV 报 `Unable to allocate` / `Insufficient memory` 时，自动重建引擎并重试当前页一次；周期重建失败会返回真实原因，不再继续调用空引擎；引擎意外为空时在 5 秒冷却后自动恢复，避免后续页面全部报 `901 引擎未初始化`。显存不足（`bad allocation` / `out of memory`）也走这条恢复路径，提示按错误来源区分「GPU 显存不足」和「系统内存不足」，重建后重试仍失败时会如实说明。新增测试 `test_memory_recovery.py`（11 项），已接入 CI。
+- **版面阅读顺序的 GPU 实测**（paddleocr 3.8.0、onnxruntime-gpu 1.23.2、RTX 3070 Ti Laptop、CUDA、small 模型）：v2.2.0 的版面分析只在 CPU 上做过端到端验证，发布 v2.2.1 前在 GPU 上补齐，OCR、版面命令、「版面阅读顺序」和表格识别均正常。在这台机器上把已有安装从 paddleocr 3.7.0 升级到 3.8.0，只更换了 `paddleocr`、`paddlex` 两个包，其余依赖不变；同样的测试页在两个版本上 OCR 和表格识别的文字、坐标逐项一致。版面分析在模型加载后约 0.07 秒/页。
+  - 同时记下一条已知限制：只开「版面阅读顺序」而不开「表格识别」时，表格内同一行单元格的左右顺序不保证，见上文「版面阅读顺序」设置。
 
 ### v2.2.0
 
